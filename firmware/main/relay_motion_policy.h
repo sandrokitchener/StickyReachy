@@ -144,7 +144,7 @@ static motion_decision_t motion_poll(motion_policy_t *s, uint32_t now, bool heal
         if (now - s->since >= MOTION_LEASE_MS) return motion_stop(s);
     } else if (s->phase == MOTION_ARMED && now - s->since >= MOTION_ARM_MS) {
         // The unused gesture expires before any preload or motor write.
-        // Keep read access and require release followed by a fresh press.
+        // Keep read access and require a new authorization.
         s->phase = MOTION_WAIT_RELEASE;
         s->since = now;
     }
@@ -162,6 +162,11 @@ static motion_decision_t motion_key(motion_policy_t *s, uint32_t now, bool down)
         else if (now - s->since >= MOTION_KEYS_UP_MS) s->phase = MOTION_WAIT_PRESS;
         break;
     case MOTION_WAIT_PRESS:
+#if STICK_PAIRED
+        // On paired Sticks A is stop-only. Holding it inhibits enable.
+        if (down) { s->phase = MOTION_WAIT_RELEASE; s->since = now; }
+        break;
+#else
         if (down) { s->phase = MOTION_PRESSING; s->since = now; }
         break;
     case MOTION_PRESSING:
@@ -171,6 +176,7 @@ static motion_decision_t motion_key(motion_policy_t *s, uint32_t now, bool down)
             s->since = now;
         }
         break;
+#endif
     default:
         if (down && s->phase >= MOTION_ARMED) return motion_stop(s);
     }

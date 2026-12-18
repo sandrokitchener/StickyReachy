@@ -29,7 +29,7 @@ $rustInfo = & rustup run stable rustc -vV
 if ($LASTEXITCODE -ne 0 -or -not ($rustInfo -match '^host: x86_64-pc-windows-msvc$')) {
     throw 'An installed stable x64 Windows MSVC Rust toolchain is required.'
 }
-$sources = @('sticky/__init__.py','sticky/sticky_motion_daemon.py','sticky/sticky_gateway.py','sticky/lan_diagnostics.py')
+$sources = @('sticky/__init__.py','sticky/sticky_motion_daemon.py','sticky/sticky_gateway.py','sticky/lan_diagnostics.py','sticky/app_runner.py')
 $allowed = $sources + @('reachy_mini_motor_controller.pyd')
 if (Test-Path -LiteralPath $runtime) {
     foreach ($item in Get-ChildItem -LiteralPath $runtime -Recurse -File -Force) {

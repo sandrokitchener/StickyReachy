@@ -14,7 +14,7 @@ static bool fake_mac(void *ctx, const uint8_t *data, size_t n, uint8_t out[32])
 static void u32le(uint8_t *p, uint32_t x) { for (int i=0;i<4;++i) p[i]=(uint8_t)(x>>(8*i)); }
 static void auth(motion_wire_t *w, const uint8_t nonce[16], uint32_t now)
 {
-    const char prefix[]="STICKY-DXL/2\n";
+    const char prefix[]="STICKY-DXL/3\n";
     uint8_t bytes[sizeof(prefix)-1+20], mac[32];
     memcpy(bytes,prefix,sizeof(prefix)-1); memcpy(bytes+sizeof(prefix)-1,nonce,16);
     u32le(bytes+sizeof(prefix)-1+16,now);

@@ -1,8 +1,8 @@
 """Windows launcher for a provisioned StickS3 motion relay.
 
 Discovery and HTTP checks are read-only. Starting this process opens one
-authenticated Pollen transport. Motion requires a separate physical key arm
-and an explicit client command. A link failure latches the launcher offline.
+authenticated Pollen transport. An explicit desktop enable requests a verified
+preload. A remains the physical stop. A link failure latches the launcher offline.
 """
 import argparse
 import asyncio
@@ -195,8 +195,57 @@ def antenna_warning(positions):
     # Consume existing cached feedback only. Never wrap or clamp a starting goal.
     if any(not -math.pi <= angle < math.pi for angle in positions):
         return ('An antenna crossed its single-turn limit. With motors off, position the antennas '
-                'halfway up and cycle Reachy motor power before arming.')
+                'halfway up and cycle Reachy motor power before enabling.')
     return None
+
+
+# ID 10 (body) and the six coupled Stewart joints, in the same order as
+# the firmware's calibrated registers. Never clip individual Stewart arms.
+HEAD_LIMITS = ((0, 4095), (1502, 2958), (1138, 2844), (1502, 2958),
+               (1138, 2594), (1252, 2958), (1138, 2594))
+
+
+def fit_recording(move, kinematics):
+    """Keep original timing and reachable samples. Work on a per-play copy."""
+    from copy import copy
+    import numpy as np
+    from reachy_mini.motion.recorded_move import linear_pose_interpolation
+
+    neutral = np.eye(4)
+    step = math.tau / 4096
+
+    def reachable(pose, yaw):
+        joints = kinematics.ik(pose, body_yaw=yaw)
+        return joints is not None and len(joints) == 7 and all(
+            lo <= (angle + math.pi) / step < hi + 1
+            for angle, (lo, hi) in zip(joints, HEAD_LIMITS))
+
+    def evaluate(t):
+        head, ears, yaw = move.evaluate(min(t, math.nextafter(move.timestamps[-1], 0.0)))
+        if not (np.isfinite(head).all() and np.isfinite(ears).all() and math.isfinite(yaw)):
+            raise ValueError('Non-finite recorded target')
+        if not reachable(head, yaw):
+            # Move the entire pose toward neutral along one continuous path,
+            # including body yaw. Each candidate must satisfy all seven axes.
+            low, high = 0.0, 1.0
+            best = neutral
+            for _ in range(10):
+                amount = (low + high) / 2
+                candidate = linear_pose_interpolation(neutral, head, amount)
+                if reachable(candidate, yaw * amount):
+                    best, low = candidate, amount
+                else:
+                    high = amount
+            if not low and not reachable(neutral, 0.0):
+                raise ValueError('Neutral pose unavailable')
+            head, yaw = best, yaw * low
+        if np.any(ears < -math.pi) or np.any(ears >= math.pi):
+            ears = np.clip(ears, -math.pi, math.pi - step)
+        return head, ears, yaw
+
+    fitted = copy(move)
+    fitted.evaluate = evaluate
+    return fitted
 
 
 def configure_recorded_move_entry(backend):
@@ -207,6 +256,7 @@ def configure_recorded_move_entry(backend):
     async def play_with_entry(move, play_frequency=100.0, initial_goto_duration=0.0,
                               audio_lead_s=0.0, cancel_token=None):
         if isinstance(move, RecordedMove):
+            move = fit_recording(move, backend.head_kinematics)
             # The stock REST route begins at the recorded pose immediately.
             # Use Pollen's measured-pose, min-jerk entry on the physical relay.
             initial_goto_duration = max(initial_goto_duration, RECORDED_MOVE_ENTRY_SECONDS)
@@ -226,6 +276,9 @@ def build_app(factory, args, address, mac, access, interface, *, reader=read_end
     locator = f'sticky-motion://{address}:{transport_port}'
     app = factory(args)
     daemon = app.state.daemon
+    from .app_runner import configure_launcher
+    app.state.startup_app_antenna_watcher_task = None
+    configure_launcher(app.state.app_manager, desktop_port)
     original_setup = daemon._setup_backend
     state = {'healthy': False, 'status': None, 'transport_error': None}
     stop_task = None
@@ -239,7 +292,7 @@ def build_app(factory, args, address, mac, access, interface, *, reader=read_end
         backend = original_setup(**options)
         # Pollen 1.9.0 otherwise queues up to 18 individual register reads in
         # one burst each second. Sticky checks faults before opening the
-        # session, again on physical arm, and independently on the Stick
+        # session, again on motor preparation, and independently on the Stick
         # during motion. Avoid competing with its 50 Hz position stream.
         if (not hasattr(backend, 'hardware_error_check_period')
                 or not callable(getattr(backend, 'read_hardware_errors', None))):
@@ -353,7 +406,7 @@ def build_app(factory, args, address, mac, access, interface, *, reader=read_end
                 }[stage])
                 gateway.invalidate()
                 detail = str(exc) if isinstance(exc, StickyStatusError) else type(exc).__name__
-                LOG.error('Sticky link lost at %s (%s). %s Control revoked; restart and physically rearm.',
+                LOG.error('Sticky link lost at %s (%s). %s Control revoked; reconnect and click Enable motors.',
                           stage, detail, state['transport_error'])
                 tasks = list(move.move_tasks.values())
                 for task in tasks:
@@ -364,6 +417,11 @@ def build_app(factory, args, address, mac, access, interface, *, reader=read_end
                     await stop_daemon()
                 except Exception:
                     LOG.exception('Sticky daemon shutdown failed after link loss')
+                if app.state.app_manager.is_app_running():
+                    try:
+                        await app.state.app_manager.stop_current_app()
+                    except Exception:
+                        LOG.exception('Could not stop the app after losing the Stick')
                 return
 
     @asynccontextmanager
@@ -373,8 +431,17 @@ def build_app(factory, args, address, mac, access, interface, *, reader=read_end
             await checked(False)
             require_torque_off(await read('/torque'))
             require_healthy_faults(await read('/faults'))
-            await daemon.start(sim=False, mockup_sim=False, serialport=locator, headless=True, use_audio=False,
-                               wake_up_on_start=False, hardware_config_filepath=None)
+            # The native controller consumes the credentials at construction.
+            # Never pass them on to app installers or launched applications.
+            os.environ['STICKS3_SERIAL_TOKEN'] = access.motion_token
+            os.environ['STICKS3_MOTION_TARGET'] = f'{address}:{transport_port}'
+            try:
+                await daemon.start(sim=False, mockup_sim=False, serialport=locator,
+                                   headless=True, use_audio=False, wake_up_on_start=False,
+                                   hardware_config_filepath=None)
+            finally:
+                os.environ.pop('STICKS3_SERIAL_TOKEN', None)
+                os.environ.pop('STICKS3_MOTION_TARGET', None)
             if daemon.backend is None or not daemon.backend.ready.is_set():
                 raise RuntimeError('Pollen backend did not start')
             # Two Sync Reads on the authenticated controller connection.
@@ -398,10 +465,11 @@ def build_app(factory, args, address, mac, access, interface, *, reader=read_end
                 task.cancel()
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
+            # Stopping the motors must never wait for a third-party process.
             try:
-                await app.state.app_manager.close()
-            finally:
                 await stop_daemon()
+            finally:
+                await app.state.app_manager.close()
             try:
                 require_torque_off(await read('/torque'))
                 LOG.info('All nine motor torque-off registers verified at shutdown')
@@ -452,16 +520,22 @@ def main():
         parser.exit(1, 'Sticky discovery or validation failed. Check the private configuration and LAN.\n')
     if version('reachy-mini') != '1.9.0':
         parser.exit(1, 'Sticky requires Pollen Reachy Mini 1.9.0.\n')
-    os.environ['HF_HUB_OFFLINE'] = '1'
-    os.environ['STICKS3_SERIAL_TOKEN'] = access.motion_token
-    os.environ['STICKS3_MOTION_TARGET'] = f'{address}:8081'
+    # Public catalog queries use the app's own login, never a developer's
+    # global CLI credentials. Pollen still reads cached moves locally first.
+    profile_dir = args.credentials.resolve().parent
+    if (profile_dir / 'uv.exe').is_file():
+        os.environ['PATH'] = str(profile_dir) + os.pathsep + os.environ.get('PATH', '')
+    os.environ.pop('HF_TOKEN', None)
+    os.environ.pop('HUGGING_FACE_HUB_TOKEN', None)
+    os.environ['HF_TOKEN_PATH'] = str(profile_dir / 'hf-token')
+    os.environ['HF_HUB_DISABLE_IMPLICIT_TOKEN'] = '1'
     sys.path.insert(0, str(isolated))
     import reachy_mini_motor_controller
     if not Path(reachy_mini_motor_controller.__file__).resolve().is_relative_to(isolated):
         raise RuntimeError('Private motor controller was not selected')
     from reachy_mini.daemon.app.main import Args, create_app
     desktop_port = DESKTOP_PORT
-    settings = Args(autostart=False, no_media=True, headless=True,
+    settings = Args(autostart=False, desktop_app_daemon=True, no_media=True, headless=True,
                     wake_up_on_start=False, goto_sleep_on_stop=False,
                     preload_datasets=False, dataset_update_interval_hours=0,
                     hardware_config_filepath=None, fastapi_host=HOST, fastapi_port=desktop_port)

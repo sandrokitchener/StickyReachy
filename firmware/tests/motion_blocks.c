@@ -126,12 +126,24 @@ static int torque(bool on)
     return submit(p,sizeof(p));
 }
 
+#if STICK_PAIRED
+static int app_enable(unsigned seq, uint32_t issued)
+{
+    return engine_process(&e,(motion_stamp_t){1,seq,issued},
+                          (const uint8_t *)"STICKY-ARM",10,NULL,0);
+}
+#endif
+
 static void armed(void)
 {
     init();
     now+=200; assert(engine_poll(&e,false,true));
+#if STICK_PAIRED
+    assert(app_enable(1, now)==0);
+#else
     now+=10; assert(engine_poll(&e,true,true));
     now+=1200; assert(engine_poll(&e,false,true));
+#endif
     assert(e.policy.phase==MOTION_ARMED && reads==6 && !writes);
 }
 
@@ -153,6 +165,23 @@ static void prepared(void)
 
 int main(void)
 {
+#if STICK_PAIRED
+    init();
+    now+=200; assert(engine_poll(&e,false,true));
+    now+=10; assert(engine_poll(&e,true,true));
+    now+=1200; assert(engine_poll(&e,false,true));
+    assert(e.policy.phase!=MOTION_ARMED && !writes);
+    now+=10; assert(engine_poll(&e,true,true));
+    assert(app_enable(1, now)<0 && !enabled);
+    init(); now+=200; assert(engine_poll(&e,false,true));
+    assert(app_enable(1, now-MOTION_FRAME_MS)<0 && !enabled);
+    init(); now+=200; assert(engine_poll(&e,false,true));
+    assert(app_enable(2, now)<0 && !enabled);
+    armed(); assert(app_enable(1, now)<0 && !enabled);
+    prepared(); assert(torque(true)==0);
+    assert(!engine_poll(&e,true,true) && e.off_verified && !e.online);
+    for(unsigned i=0;i<9;++i) assert(!regs[i][64]);
+#endif
     prepared();
     assert(torque(true)==0 && enabled==1 && enabled_at_read==5 && reads==8);
     assert(e.policy.phase==MOTION_ACTIVE && torque(false)==0 && e.off_verified);
@@ -163,8 +192,12 @@ int main(void)
     unsigned prior_writes = writes;
     regs[8][64]=1;
     now+=200; assert(engine_poll(&e,false,true));
+#if STICK_PAIRED
+    assert(app_enable(e.policy.sequence+1,now)<0);
+#else
     now+=10; assert(engine_poll(&e,true,true));
     now+=1200; assert(!engine_poll(&e,false,true));
+#endif
     assert(!e.off_verified && !e.online && writes==prior_writes);
 
     const unsigned config_fields[]={0,1,6,10,11,20,23,48,51,52,55,60,63,64,68,69,70,98,144,145,146};

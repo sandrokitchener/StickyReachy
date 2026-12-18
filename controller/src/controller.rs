@@ -323,6 +323,8 @@ impl ReachyMiniMotorController {
         // Pollen normally preloads in radians before calling enable_torque.
         // Preserve raw ticks and preload the whole pose in one Sync Write.
         let bus = self.serial_port.as_mut();
+        if stopped() { return Err("controller stopped before motor preparation".into()); }
+        bus.write_all(crate::tcp_serial::APP_ENABLE)?;
         let position = stable_preload_positions(|| {
             if stopped() { return Err("controller stopped before preload".into()); }
             Ok(self.dph_v2.sync_read(bus, &self.all_ids, 132, 4)?)

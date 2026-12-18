@@ -26,7 +26,9 @@ SDK_MESSAGES = {
 SDK_OBSERVE_MESSAGES = {'get_motor_mode', 'get_state', 'get_version', 'get_hardware_id', 'get_tracked_face'}
 GET_PATHS = {
     '/api/daemon/status', '/api/daemon/hardware-id', '/api/daemon/robot-app-lock-status',
-    '/api/apps/current-app-status', '/api/move/running', '/api/motors/status',
+    '/api/apps/current-app-status', '/api/apps/list-available',
+    '/api/apps/list-available/installed', '/api/apps/check-updates',
+    '/api/move/running', '/api/motors/status',
     '/api/media/status', '/api/media/sounds', '/api/media/tracking/face',
     '/api/kinematics/info', '/api/kinematics/urdf', '/api/camera/specs',
     '/api/state/present_head_pose', '/api/state/present_body_yaw',
@@ -47,6 +49,11 @@ PHYSICAL_POST_PATHS = {
     '/api/move/play/wake_up', '/api/move/play/goto_sleep',
     '/api/motors/set_mode/enabled', '/api/motors/set_mode/disabled',
 }
+APP_JOB = re.compile(r'/api/apps/job-status/[a-zA-Z0-9_-]+')
+APP_CHANGE = re.compile(r'/api/apps/(?:install|(?:update|remove)/[a-zA-Z0-9_][a-zA-Z0-9_.-]*)')
+APP_START = re.compile(r'/api/apps/start-app/[a-zA-Z0-9_][a-zA-Z0-9_.-]*')
+APP_STOP = '/api/apps/stop-current-app'
+DESKTOP_ORIGINS = {b'http://tauri.localhost', b'https://tauri.localhost', b'tauri://localhost'}
 DATASET = r'[A-Za-z0-9_-]+/[A-Za-z0-9_.-]+'
 LIST_MOVES = re.compile('/api/move/recorded-move-datasets/list/' + DATASET)
 PLAY_MOVE = re.compile('/api/move/play/recorded-move-dataset/' + DATASET + r'/[^/]+')
@@ -193,24 +200,53 @@ class StickyGateway:
                     return await reply({'detail': error, **self.control(client)}, 409)
             return await reply(self.control(client))
         if (ws and path in OBSERVE_WS) or (method == 'GET' and (
-                path in GET_PATHS or LIST_MOVES.fullmatch(path) or MESH.fullmatch(path))):
+                path in GET_PATHS or APP_JOB.fullmatch(path) or LIST_MOVES.fullmatch(path) or MESH.fullmatch(path))):
+            return await self.app(scope, receive, send)
+        if method == 'POST' and (path == APP_STOP or APP_CHANGE.fullmatch(path) or APP_START.fullmatch(path)):
+            # Installing and starting apps runs code on this PC. Restrict these
+            # actions to requests from the packaged desktop webview.
+            origins = [v for k, v in scope['headers'] if k.lower() == b'origin']
+            if len(origins) != 1 or origins[0] not in DESKTOP_ORIGINS:
+                return await reply({'detail': 'Use the installed desktop app'}, 403)
+            if path != APP_STOP and self.managed():
+                return await reply({'detail': 'Stop the running app first'}, 409)
+            if APP_START.fullmatch(path) and (not self.ready() or self.owner != client
+                    or (self.motion_state and not self.motion_state().get('motors_enabled'))
+                    or self.writers or (self.move_running and self.move_running())
+                    or time.monotonic() < self.sdk_busy_until):
+                return await reply({'detail': 'Enable motors and finish the current move first'}, 409)
             return await self.app(scope, receive, send)
         posts = PHYSICAL_POST_PATHS if self.transport == 'sticks3' else POST_PATHS
         if not ((ws and path in CONTROL_WS) or
                 (method == 'POST' and (path in posts or PLAY_MOVE.fullmatch(path)))):
             return await reply({'detail': 'Operation unavailable in Sticky Reachy'}, 403)
-        if client != self.owner or self.managed():
+        safe_stop = method == 'POST' and path in ('/api/move/stop', '/api/motors/set_mode/disabled')
+        enabling = path == '/api/motors/set_mode/enabled'
+        if enabling and self.transport == 'sticks3':
+            # Only the explicit desktop button authorizes an enable. Generic
+            # SDK mode changes, startup and animation requests cannot do so.
+            headers = dict(scope['headers'])
+            if (headers.get(b'origin') not in DESKTOP_ORIGINS
+                    or headers.get(b'x-sticky-action') != b'enable'):
+                return await reply({'detail': 'Use Enable motors in Sticky Reachy'}, 403)
+            if self.owner is None and self.ready():
+                error = await self.transfer(client, client)
+                if error:
+                    return await reply({'detail': error}, 409)
+        # A local Pollen app holds the app lock and uses its own SDK socket.
+        # Do not give an existing desktop socket control when the lock changes.
+        app_socket = ws and path == '/ws/sdk' and self.managed() and not any(
+            key.lower() == b'origin' for key, _ in scope['headers'])
+        if not safe_stop and (client != self.owner or (self.managed() and not app_socket)):
             return await reply({'detail': 'Control is busy', **self.control(client)}, 409)
         if not self.ready():
             return await reply({'detail': 'Desktop service unavailable'}, 503)
         if self.motion_state:
             state = self.motion_state()
-            # Enabling is an explicit action after the fresh physical key
-            # gesture. Other motion requires confirmed active torque.
-            safe_stop = path in ('/api/move/stop', '/api/motors/set_mode/disabled')
-            enabling = path == '/api/motors/set_mode/enabled'
-            if not safe_stop and not (state.get('armed') if enabling else state.get('motors_enabled')):
-                return await reply({'detail': 'Arm and enable Sticky motors first'}, 409)
+            if enabling and (state.get('transport_error') or state.get('armed') or state.get('motors_enabled')):
+                return await reply({'detail': 'Check the Stick status before enabling'}, 409)
+            if not safe_stop and not enabling and not state.get('motors_enabled'):
+                return await reply({'detail': 'Enable Sticky motors first'}, 409)
             if method == 'POST' and not safe_stop and self.move_running and (
                     self.writers or self.move_running() or time.monotonic() < self.sdk_busy_until):
                 return await reply({'detail': 'Wait for the current move to finish'}, 409)
@@ -236,7 +272,7 @@ class StickyGateway:
             if event is not None and event['type'] == 'websocket.disconnect':
                 return event
             if event is None or revoked.is_set() or (event['type'] == 'websocket.receive' and (
-                    self.managed() or not self.ready() or client != self.owner
+                    self.managed() != app_socket or not self.ready() or client != self.owner
                     or (self.motion_state and not self.motion_state().get('motors_enabled'))
                     or (path == TARGET_WS and self.move_running and self.move_running())
                     or (path == '/ws/sdk' and not sdk_allowed(event)))):

@@ -1,5 +1,6 @@
 """Exercise the desktop gate without any USB device, network connection or robot."""
 import asyncio
+import re
 import unittest
 from unittest.mock import patch
 
@@ -46,21 +47,46 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.gateway.owner)
         self.assertEqual(self.calls, [])
 
-    async def test_claim_arm_and_release(self):
-        control = "/api/sticky/control"
+    async def test_app_catalog_without_motor_ownership(self):
+        paths = ["/api/apps/list-available", "/api/apps/list-available/installed",
+                 "/api/apps/check-updates"]
+        for path in paths:
+            self.assertEqual((await self.client.get(path)).status_code, 200)
+            self.assertEqual((await self.client.post(path)).status_code, 403)
+        self.assertIsNone(self.gateway.owner)
+        self.assertEqual(self.calls, paths)
+
+    async def test_one_click_enable_and_revoke(self):
         enable = "/api/motors/set_mode/enabled"
-        self.assertEqual((await self.client.post(enable)).status_code, 409)
+        headers = {"Origin": "http://tauri.localhost", "X-Sticky-Action": "enable"}
+        self.gateway.origins = re.compile("http://tauri.localhost")
+        self.assertEqual((await self.client.post(enable)).status_code, 403)
+        self.assertIsNone(self.gateway.owner)
         self.idle = False
-        self.assertEqual((await self.client.post(control, json={"owner": "desktop"})).status_code, 409)
+        self.assertEqual((await self.client.post(enable, headers=headers)).status_code, 409)
         self.idle = True
-        self.assertEqual((await self.client.post(control, json={"owner": "desktop"})).status_code, 200)
-        self.assertEqual((await self.client.post(enable)).status_code, 409)
-        self.state["armed"] = True
-        self.assertEqual((await self.client.post(control, json={"owner": None})).status_code, 409)
-        self.assertEqual((await self.client.post(enable)).status_code, 200)
+        self.assertEqual((await self.client.post(enable, headers=headers)).status_code, 200)
+        self.assertEqual(self.gateway.owner, "desktop")
+        self.assertEqual((await self.client.post("/api/move/goto")).status_code, 409)
+        self.state["motors_enabled"] = True
+        self.assertEqual((await self.client.post("/api/move/goto")).status_code, 200)
         self.gateway.invalidate()
-        self.assertEqual((await self.client.post(enable)).status_code, 409)
-        self.assertEqual(self.calls, [enable])
+        self.assertEqual((await self.client.post("/api/move/goto")).status_code, 409)
+        self.assertEqual(self.calls, [enable, "/api/move/goto"])
+
+    async def test_app_actions_and_emergency_stop(self):
+        self.gateway.origins = re.compile("http://tauri.localhost")
+        headers = {"Origin": "http://tauri.localhost"}
+        start = "/api/apps/start-app/probe"
+        self.assertEqual((await self.client.post("/api/apps/install")).status_code, 403)
+        self.assertEqual((await self.client.post(start, headers=headers)).status_code, 409)
+        self.gateway.owner = "desktop"
+        self.state["motors_enabled"] = True
+        self.assertEqual((await self.client.post(start, headers=headers)).status_code, 200)
+        self.gateway.managed = lambda: True
+        self.assertEqual((await self.client.post("/api/move/goto")).status_code, 409)
+        for route in ("/api/move/stop", "/api/motors/set_mode/disabled", "/api/apps/stop-current-app"):
+            self.assertEqual((await self.client.post(route, headers=headers)).status_code, 200)
 
     async def test_release_requires_idle_readback(self):
         control = "/api/sticky/control"
@@ -93,7 +119,7 @@ class DesktopTests(unittest.IsolatedAsyncioTestCase):
         from pathlib import Path
         root = Path(__file__).resolve().parents[1]
         for file in ("controller/src/tcp_serial.rs", "firmware/main/motion_wire.h"):
-            self.assertIn(r'"STICKY-DXL/2\n"', (root / file).read_text(encoding="utf8"))
+            self.assertIn(r'"STICKY-DXL/3\n"', (root / file).read_text(encoding="utf8"))
         for file in ("desktop/src/config/stickyPort.ts", "desktop/src-tauri/src/sticky_service.rs"):
             self.assertIn(f"= {DESKTOP_PORT};", (root / file).read_text(encoding="utf8"))
 

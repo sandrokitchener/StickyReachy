@@ -37,7 +37,7 @@ Sticky Reachy is an independent community project built on [Pollen Robotics’ R
   <br><sub>Product photo and hardware diagram by <a href="https://docs.m5stack.com/en/core/StickS3">M5Stack</a>. Click either image for the hardware guide.</sub>
 </p>
 
-You’ll need a **Reachy Mini Lite**, a **StickS3**, a **powered USB dock** and a **USB data cable**. The blue button below the screen is **A**. You’ll use it to arm the robot after connecting.
+You’ll need a **Reachy Mini Lite**, a **StickS3**, a **powered USB dock** and a **USB data cable**. The blue button below the screen is **A**. Press it to stop the motors in an emergency.
 
 ## Read the face
 
@@ -58,7 +58,7 @@ The animated Stick above is a mockup. These are the actual 135 × 240 pixel layo
 | Sleepy eyes | Still waiting for Wi-Fi or USB. Check the first two rows. |
 | Looking sideways | Both links are ready. Waiting for the desktop app. |
 | Mint eyes | Connected or torque confirmed off. Read the motion row for the exact state. |
-| Gold rings | A is held, the robot is armed, or motors are preparing to enable. |
+| Gold rings | The Stick is checking motor positions before enabling torque. |
 | Smiling eyes | Torque is on. The robot can move. |
 | Pause bars | Stopping is in progress. Wait for **TORQUE OFF**. |
 | Red crosses | Check the last row for the fault and motor ID, when available. |
@@ -72,11 +72,21 @@ The animated Stick above is a mockup. These are the actual 135 × 240 pixel layo
 4. Connect the **powered USB dock** to its power supply. Unplug the StickS3 from the PC and plug it into the dock. Connect the Lite to the dock’s USB data port and power on the Lite. Keep the computer on the same network and choose **Run Sticky Reachy**.
 5. On subsequent launches the app uses the saved pairing. To change networks, reconnect the paired Stick over USB and choose **Update paired Stick Wi-Fi**.
 
-Connection leaves the motors off. Keep the robot clear of obstacles and wait for the app to prompt you before holding blue A for 1–3 seconds and releasing. Enable motors only when ready to move. Disable motors before releasing control.
+## Play an expression
+
+Connection leaves the motors off. Clear the area around Reachy, release the blue A button and click **Enable motors** once. Wait for **TORQUE ON**. Open **Expressions** and choose a movement. You can play more expressions without enabling again.
+
+Use **Disable motors** when finished. **Press blue A to stop in an emergency.** After a stop or a lost connection, reconnect and enable again. Motion never resumes automatically.
+
+The desktop player uses Pollen’s original recordings. When a sample exceeds calibrated travel, the player reduces the head pose toward neutral as a unit and limits antenna travel. The files and timing stay intact. The Stick still checks the targets independently.
+
+## Desktop apps
+
+Browse the catalog and install trusted apps on the Windows PC. Apps use a separate Python environment and run with your Windows account’s permissions. Enable motors before starting a motion app. Stop the app before returning to manual control. This build supports the motion path. Wireless camera, microphone and speaker streaming are unavailable. Apps requiring those features or a hardcoded port may not work.
 
 ## Compatibility and privacy
 
-Use matching STICKY-DXL/2 firmware and controller builds. Other firmware may fail the handshake. The desktop gateway listens on 127.0.0.1 port 18001. No external robot service is required. The app keeps pairing data under `%LOCALAPPDATA%\Sticky Reachy Standalone`. Keep this folder and any device backups private. The Wi-Fi password is provisioned over USB and stored on the device. Treat physical access to its flash as access to the credentials.
+Use matching STICKY-DXL/3 firmware and controller builds. Other firmware may fail the handshake. The desktop gateway listens on 127.0.0.1 port 18001. No external robot service is required. The app keeps pairing data under `%LOCALAPPDATA%\Sticky Reachy Standalone`. Keep this folder and any device backups private. The Wi-Fi password is provisioned over USB and stored on the device. Treat physical access to its flash as access to the credentials.
 
 ## Build on Windows x64
 
@@ -105,6 +115,8 @@ $env:Path = (& $python -c 'import sys; print(sys.base_prefix)') + ';' + $env:Pat
 rustup run stable cargo test --locked --manifest-path controller/Cargo.toml --lib
 & $python -B desktop/scripts/sticky/test_pair.py
 & $python -B runtime/test_desktop.py
+# After downloading the animation libraries
+& $python -B runtime/test_recordings.py
 ```
 
 This preview has been tested with simulated motion. End-to-end flashing and physical motion with this standalone build still need validation. The preview installer is unsigned. Install updates manually.
@@ -131,7 +143,7 @@ This preview has been tested with simulated motion. End-to-end flashing and phys
 
 The original animations come from Pollen Robotics’ [Emotions Library](https://huggingface.co/datasets/pollen-robotics/reachy-mini-emotions-library) and [Dances Library](https://huggingface.co/datasets/pollen-robotics/reachy-mini-dances-library), hosted on Hugging Face. Thank you to the people who created and recorded those movements.
 
-**M5Stack** designed the [StickS3](https://docs.m5stack.com/en/core/StickS3). Its Wi-Fi radio, display and physical buttons let us connect the Lite to the network, show connection status and arm the robot at the device.
+**M5Stack** designed the [StickS3](https://docs.m5stack.com/en/core/StickS3). Its Wi-Fi radio, display and physical buttons let us connect the Lite to the network, show connection status and stop motion at the device.
 
 We also thank the teams behind the tools and components we use.
 

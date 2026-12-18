@@ -113,8 +113,8 @@ export default function StickyControls({
     if (
       changing.current ||
       !status?.connected ||
-      control?.owner !== 'desktop' ||
-      (mode === 'enabled' && (!status.armed || busy))
+      !control ||
+      (mode === 'enabled' && (status.armed || status.transport_error || busy))
     )
       return;
     changing.current = true;
@@ -123,10 +123,13 @@ export default function StickyControls({
     try {
       const response = await fetch(`${STICKY_URL}/api/motors/set_mode/${mode}`, {
         method: 'POST',
+        headers: mode === 'enabled' ? { 'X-Sticky-Action': 'enable' } : {},
         signal: AbortSignal.timeout(10000),
       });
-      if (!response.ok)
-        throw new Error('Motor mode request failed. Check the Stick connection and arm state.');
+      if (!response.ok) {
+        const body = await response.json().catch(() => null);
+        throw new Error(typeof body?.detail === 'string' ? body.detail : 'Check the Stick connection.');
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Motor mode request failed.');
     } finally {
@@ -152,22 +155,22 @@ export default function StickyControls({
       {status?.transport === 'sticks3' &&
         status.connected &&
         !status.transport_error &&
-        control?.owner === 'desktop' && (
+        control && (
           <Typography variant="caption">
             {status.motors_enabled
-              ? 'Motors enabled'
+              ? 'Motors enabled. Press blue A to stop.'
               : status.armed
-                ? 'Physical arm verified. Enable motors when ready.'
-                : 'Hold the Stick A button for 1–3 seconds, then release to arm.'}
+                ? 'Checking motor positions…'
+                : 'Clear space around Reachy, then click Enable motors. Blue A stops motion.'}
           </Typography>
         )}
       <Box sx={{ display: 'flex', gap: 0.5, flexWrap: 'wrap' }}>
-        {control?.owner === null && (
+        {status?.transport === 'simulation' && control?.owner === null && (
           <Button size="small" disabled={transferBlocked} onClick={() => void transfer('desktop')}>
             Take control
           </Button>
         )}
-        {control?.owner === 'desktop' && (
+        {control && (status?.transport === 'sticks3' || control.owner === 'desktop') && (
           <>
             {status?.transport === 'sticks3' &&
               (status.motors_enabled ? (
@@ -181,15 +184,17 @@ export default function StickyControls({
               ) : (
                 <Button
                   size="small"
-                  disabled={blocked || !status.armed}
+                  disabled={blocked || !!status.armed || !!status.transport_error}
                   onClick={() => void motorMode('enabled')}
                 >
                   Enable motors
                 </Button>
               ))}
-            <Button size="small" disabled={transferBlocked} onClick={() => void transfer(null)}>
-              Release
-            </Button>
+            {control.owner === 'desktop' && (
+              <Button size="small" disabled={transferBlocked} onClick={() => void transfer(null)}>
+                Release
+              </Button>
+            )}
           </>
         )}
       </Box>

@@ -397,6 +397,25 @@ static int engine_process(motion_engine_t *e, motion_stamp_t stamp, const uint8_
             goto fail;
     }
 #endif
+#if STICK_PAIRED
+    // wire_verify already authenticated this non-DXL frame. Consume it
+    // locally, never on USB. No torque until the measured preload and
+    // normal verified enable sequence complete. The USB guard samples A
+    // again before every read and write, including engine_config below.
+    if (frame && n == 10 && !memcmp(frame, "STICKY-ARM", 10)) {
+        uint32_t now = engine_now(e);
+        if (e->policy.phase != MOTION_WAIT_PRESS ||
+            stamp.session != e->policy.session || !stamp.sequence ||
+            stamp.sequence != e->policy.sequence + 1 ||
+            now - stamp.issued_ms >= MOTION_FRAME_MS) goto fail;
+        e->policy.sequence = stamp.sequence;
+        e->policy.since = now;
+        e->policy.phase = MOTION_ARMED;
+        e->off_verified = false;
+        if (!engine_config(e)) goto fail;
+        return 0;
+    }
+#endif
     motion_feedback_t f;
     f.verified = false;
     motion_phase_t previous = e->policy.phase;

@@ -1,7 +1,7 @@
 #pragma once
 #include "relay_motion_policy.h"
 
-#define MOTION_HELLO "STICKY-DXL/2\n"
+#define MOTION_HELLO "STICKY-DXL/3\n"
 enum { WIRE_HEADER = 10, WIRE_TAG = 32, WIRE_PACKET = MOTION_POSE_BYTES,
        WIRE_MAX = WIRE_HEADER + WIRE_PACKET + WIRE_TAG };
 typedef bool (*motion_mac_fn)(void *, const uint8_t *, size_t, uint8_t[WIRE_TAG]);

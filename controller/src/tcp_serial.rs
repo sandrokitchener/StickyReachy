@@ -9,7 +9,8 @@ use std::{
 
 const READ_SCHEME: &str = "tcp://";
 const MOTION_SCHEME: &str = "sticky-motion://";
-const MOTION_HELLO: &[u8] = b"STICKY-DXL/2\n";
+const MOTION_HELLO: &[u8] = b"STICKY-DXL/3\n";
+pub(crate) const APP_ENABLE: &[u8] = b"STICKY-ARM";
 const MAX_COMMAND: usize = 59; // Sync Write of all nine goal positions.
 const GOAL_SKIPPED: u8 = 0x16;
 const MAX_CHALLENGE_DELAY: Duration = Duration::from_millis(25);
@@ -147,11 +148,12 @@ impl MotionSession {
         frame: &[u8],
         timeout: Duration,
     ) -> io::Result<usize> {
-        // rustypot emits exactly one DYNAMIXEL packet per write_all call.
-        if !(10..=MAX_COMMAND).contains(&frame.len())
+        // A single authenticated control frame precedes the measured preload.
+        let prepare = frame == APP_ENABLE;
+        if !prepare && (!(10..=MAX_COMMAND).contains(&frame.len())
             || !frame.starts_with(&[0xff, 0xff, 0xfd, 0x00])
             || usize::from(u16::from_le_bytes([frame[5], frame[6]])) + 7 != frame.len()
-            || (frame.len() > 44 && !valid_goal(frame))
+            || (frame.len() > 44 && !valid_goal(frame)))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -165,7 +167,7 @@ impl MotionSession {
         let read_timeout = if retryable && self.torque == TorqueState::Initial {
             timeout.max(Duration::from_millis(200))
         } else { timeout };
-        let budget = if retryable { read_timeout.saturating_mul(2) } else if torque_change {
+        let budget = if retryable { read_timeout.saturating_mul(2) } else if torque_change || prepare {
             timeout.max(TORQUE_ACK_TIMEOUT)
         } else { timeout };
         let deadline = Instant::now() + budget;
@@ -202,7 +204,7 @@ impl MotionSession {
                 if remaining.is_zero() {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "relay acknowledgement deadline"));
                 }
-                let per_read = if torque_change { budget } else { read_timeout };
+                let per_read = if torque_change || prepare { budget } else { read_timeout };
                 stream.set_read_timeout(Some(remaining.min(per_read)))?;
                 let mut acknowledgement = [0u8];
                 stream.read_exact(&mut acknowledgement)?;
