@@ -1,13 +1,57 @@
-# Sticky Reachy Standalone
+<p align="center">
+  <img src="desktop/src/assets/sticky-reachy.png" width="285" alt="Sticky Reachy surfing a wave on a StickS3">
+  &nbsp;&nbsp;
+  <img src="docs/assets/sticks3-preview.gif" width="137" alt="Animated StickS3 mockup cycling through seven Reachy expressions">
+</p>
 
-Turn a wired Reachy Mini Lite into a Wi-Fi robot using an M5Stack StickS3, a powered USB dock and the modified Reachy Mini Control desktop app. This Windows x64 preview includes the desktop app, USB setup assistant, firmware, local gateway and Rust motor controller.
+<h1 align="center">Sticky Reachy Standalone</h1>
+
+<p align="center">
+  <strong>Give your wired Reachy Mini Lite a Wi-Fi connection and a second little face.</strong><br>
+  Windows x64 preview · M5Stack StickS3 · 2.4 GHz Wi-Fi
+</p>
+
+<p align="center">
+  <a href="https://github.com/sandrokitchener/StickyReachy/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/sandrokitchener/StickyReachy?style=flat"></a>
+  &nbsp; <a href="#meet-the-sticks3">Hardware</a> · <a href="#read-the-face">Expressions</a> · <a href="#first-run">Setup</a> · <a href="#build-on-windows-x64">Build</a> · <a href="#star-history">Star history</a>
+</p>
+
+The StickS3 plugs into a powered dock next to Reachy. Your PC sends motion commands over Wi-Fi, and the Stick passes them to the robot over USB. The desktop app guides you through flashing, pairing and playing the original animations.
+
 
 Sticky Reachy is an independent community project built on [Pollen Robotics’ Reachy Mini](https://github.com/pollen-robotics/reachy_mini) and [M5Stack’s StickS3](https://docs.m5stack.com/en/core/StickS3). [Meet the teams behind the hardware, software and animations](#credits).
 
 <p align="center">
-  <a href="https://bringthebots.com/"><img src="docs/assets/bring-the-bots-logo.png" width="150" alt="Bring the Bots by Robotainment LLC"></a><br>
+  <a href="https://bringthebots.com/"><img src="docs/assets/bring-the-bots-logo.png" width="95" alt="Bring the Bots by Robotainment LLC"></a><br>
   Sponsored by <a href="https://bringthebots.com/"><strong>Robotainment LLC</strong></a>
 </p>
+
+## Meet the StickS3
+
+<p align="center">
+  <a href="https://docs.m5stack.com/en/core/StickS3"><img width="265" src="https://m5stack-doc.oss-cn-shenzhen.aliyuncs.com/1207/K150-stickS3_main-products_02.webp" alt="Front view of the M5Stack StickS3 with its display and blue A button"></a>
+  <a href="https://docs.m5stack.com/en/core/StickS3"><img width="265" src="https://m5stack-doc.oss-cn-shenzhen.aliyuncs.com/1207/K150-stickS3_main-products_01.webp" alt="M5Stack diagram showing the StickS3 buttons, connectors and internal electronics"></a>
+  <br><sub>Product photo and hardware diagram by <a href="https://docs.m5stack.com/en/core/StickS3">M5Stack</a>. Click either image for the hardware guide.</sub>
+</p>
+
+You’ll need a **Reachy Mini Lite**, a **StickS3**, a **powered USB dock** and a **USB data cable**. The blue button below the screen is **A**. You’ll use it to arm the robot after connecting.
+
+## Read the face
+
+![Seven firmware screens from left to right showing waiting, no session, connected, armed, torque on, stopping and a timeout on motor 13](docs/assets/stick-faces.png)
+
+The animated Stick above is a mockup. These are the actual 135 × 240 pixel layouts rendered by the firmware with sample data.
+
+| Look | What Reachy is telling you |
+| --- | --- |
+| Sleepy eyes | Still waiting for Wi-Fi or USB. Check the first two rows. |
+| Looking sideways | Both links are ready. Waiting for the desktop app. |
+| Mint eyes | Connected or torque confirmed off. Read the motion row for the exact state. |
+| Gold rings | A is held, the robot is armed, or motors are preparing to enable. |
+| Smiling eyes | Torque is on. The robot can move. |
+| Pause bars | Stopping is in progress. Wait for **TORQUE OFF**. |
+| Red crosses | Check the last row for the fault and motor ID, when available. |
+
 
 ## First run
 
@@ -53,6 +97,22 @@ rustup run stable cargo test --locked --manifest-path controller/Cargo.toml --li
 ```
 
 This preview has been tested with simulated motion. End-to-end flashing and physical motion with this standalone build still need validation. The preview installer is unsigned. Install updates manually.
+
+## Star history
+
+[Follow Sticky Reachy on Star History](https://www.star-history.com/#sandrokitchener/StickyReachy&Date) or [see who’s starred the project](https://github.com/sandrokitchener/StickyReachy/stargazers).
+
+<details>
+  <summary>Show the star chart</summary>
+
+  <a href="https://www.star-history.com/#sandrokitchener/StickyReachy&amp;Date">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=sandrokitchener/StickyReachy&amp;type=Date&amp;theme=dark">
+      <img src="https://api.star-history.com/svg?repos=sandrokitchener/StickyReachy&amp;type=Date" alt="Sticky Reachy GitHub stars over time" width="720">
+    </picture>
+  </a>
+</details>
+
 
 ## Credits
 
