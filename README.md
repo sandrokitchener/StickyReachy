@@ -2,6 +2,8 @@
 
 Turn a wired Reachy Mini Lite into a Wi-Fi robot using an M5Stack StickS3, a powered USB dock and the modified Reachy Mini Control desktop app. This Windows x64 preview includes the desktop app, USB setup assistant, firmware, local gateway and Rust motor controller.
 
+Sticky Reachy is an independent community project built on [Pollen Robotics’ Reachy Mini](https://github.com/pollen-robotics/reachy_mini) and [M5Stack’s StickS3](https://docs.m5stack.com/en/core/StickS3). [Meet the teams behind the hardware, software and animations](#credits).
+
 ## First run
 
 1. Install the Windows MSI and open **Sticky Reachy Standalone**. Allow internet access for the first download of USB tools, runtime dependencies and animations.
@@ -49,4 +51,21 @@ This preview has been tested with simulated motion. End-to-end flashing and phys
 
 ## Credits
 
-Based on Pollen Robotics Reachy Mini Control and Reachy Mini motor controller. See [the desktop licence](desktop/LICENCE) and the notices in the source tree. See the [repository license](LICENSE) for the Apache License 2.0.
+**Pollen Robotics and the Reachy Mini contributors** created the robot and the software that makes it move. We adapted [Reachy Mini Control](https://github.com/pollen-robotics/reachy-mini-desktop-app) for the desktop app and [Reachy Mini Motor Controller](https://github.com/pollen-robotics/reachy-mini-motor-controller) for wireless motor communication. The gateway uses the [Reachy Mini SDK and daemon](https://github.com/pollen-robotics/reachy_mini).
+
+The original animations come from Pollen Robotics’ [Emotions Library](https://huggingface.co/datasets/pollen-robotics/reachy-mini-emotions-library) and [Dances Library](https://huggingface.co/datasets/pollen-robotics/reachy-mini-dances-library), hosted on Hugging Face. Thank you to the people who created and recorded those movements.
+
+**M5Stack** designed the [StickS3](https://docs.m5stack.com/en/core/StickS3). Its Wi-Fi radio, display and physical buttons let us connect the Lite to the network, show connection status and arm the robot at the device.
+
+We also thank the teams behind the tools and components we use.
+
+- **Espressif Systems** provides the ESP32-S3 chip, [ESP-IDF](https://github.com/espressif/esp-idf), the [USB host driver](https://components.espressif.com/components/espressif/usb_host_cdc_acm) and [esptool](https://github.com/espressif/esptool) for flashing.
+- **ROBOTIS** makes the DYNAMIXEL motors. The controller uses [RustyPot](https://github.com/pollen-robotics/rustypot) to communicate over [DYNAMIXEL Protocol 2.0](https://emanual.robotis.com/docs/en/dxl/protocol2/).
+- **[PlatformIO](https://platformio.org/)** builds the firmware. **[Tauri](https://tauri.app/)** and **[React](https://react.dev/)** power the desktop app. **[Astral’s uv](https://github.com/astral-sh/uv)** sets up the Python runtime.
+- **Nonpolynomial and the [btleplug contributors](https://github.com/deviceplug/btleplug)** developed the Bluetooth library included in the desktop source.
+
+Sticky Reachy adds the StickS3 firmware, Wi-Fi motor transport, local gateway and guided USB setup. This community adaptation is independent of the original manufacturers.
+
+## License and notices
+
+See the [repository license](LICENSE), [Reachy Mini Control license](desktop/LICENCE) and [btleplug copyright and license](desktop/src-tauri/btleplug-patch/LICENSE.md). The linked animation datasets and third-party dependencies have their own license terms.
