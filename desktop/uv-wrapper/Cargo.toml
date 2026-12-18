@@ -1,0 +1,18 @@
+[package]
+name = "uv-wrapper"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "uv-trampoline"
+path = "src/bin/uv-trampoline.rs"
+
+[dependencies]
+log = "0.4"
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+signal-hook = "0.3"
+
+
+[target.'cfg(windows)'.dependencies]
+sha2 = "0.10.9"

@@ -1,0 +1,11 @@
+build/
+managed_components/
+sdkconfig*
+!sdkconfig.defaults
+.pio/
+.platformio/
+.env
+main/credentials.h
+*.log
+.vscode/
+

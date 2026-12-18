@@ -1,0 +1,14 @@
+{
+  "bundle": {
+    "resources": {
+      "../scripts/avast_ssl_fix.py": "scripts/avast_ssl_fix.py",
+      "sticky-runtime/": "sticky-runtime/",
+      "sticky-pair/": "sticky-pair/"
+    },
+    "windows": {
+      "certificateThumbprint": null,
+      "digestAlgorithm": "sha256",
+      "timestampUrl": "http://timestamp.digicert.com"
+    }
+  }
+}
