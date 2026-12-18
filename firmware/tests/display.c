@@ -14,7 +14,13 @@ static void check_text(const char *text, unsigned scale)
 int main(void)
 {
     assert(LCD_TOP + 3 * LCD_CARD == LCD_HEIGHT);
-    check_text("REACHY", 3);
+    for (int face = FACE_WAIT; face <= FACE_FAULT; ++face) {
+        uint16_t row[LCD_WIDTH + 2] = {0};
+        for (int y = 0; y < LCD_TOP; ++y) {
+            draw_row(row+1, y, NULL, face);
+            assert(!row[0] && !row[LCD_WIDTH+1]);
+        }
+    }
 #if STICK_LAN_MOTION
     const char *states[] = {"NO SESSION","CONNECTED","ARMED","TORQUE ON","STOPPING","TORQUE OFF","ENDED",
                             "A HELD","PRELOAD","ENABLING"};
@@ -23,6 +29,15 @@ int main(void)
                             "LINK LOST","NETWORK","GUARD"};
     for (unsigned i=0; i<sizeof(errors)/sizeof(errors[0]); ++i) check_text(errors[i],2);
     lcd_relay_t old = {0}, next = {.state=states[0]};
+    const face_t expected[] = {FACE_LOOK, FACE_READY, FACE_ARMED, FACE_ACTIVE,
+        FACE_STOP, FACE_READY, FACE_READY, FACE_ARMED, FACE_ARMED, FACE_ARMED};
+    for (unsigned j=0; j<sizeof(states)/sizeof(states[0]); ++j) {
+        lcd_relay_t sample = {.ip=1, .state=states[j]};
+        assert(relay_face(&sample,true)==expected[j]);
+        sample.failure="TIMEOUT";
+        assert(relay_face(&sample,false)==FACE_FAULT);
+    }
+    assert(relay_face(&next,true)==FACE_WAIT);
     char text[16];
     assert(relay_changes(&old,&next,false,false)==7);
     old=next;
@@ -61,9 +76,9 @@ int main(void)
                 if (i==2) assert(!strcmp(card.value,next.failure ? next.failure : next.state));
                 uint16_t row[LCD_WIDTH+2]={0};
                 for (int y=0; y<LCD_CARD; ++y) {
-                    draw_row(row+1,y,&card);
+                    draw_row(row+1,y,&card,relay_face(&next,j%2));
                     assert(!row[0] && !row[LCD_WIDTH+1]);
-                    if(y==32) {
+                    if(y==23) {
                         bool ink=false;
                         uint16_t c=(uint16_t)((card.color<<8)|(card.color>>8));
                         for (int x=1;x<=LCD_WIDTH;++x) ink |= row[x]==c;
@@ -87,7 +102,7 @@ int main(void)
         assert(!strcmp(card[2].value, values[bits >> 2]));
         uint16_t row[LCD_WIDTH + 2] = {0};
         for (int y = -LCD_TOP; y < LCD_HEIGHT - LCD_TOP; ++y) {
-            draw_row(&row[1], y < 0 ? y + LCD_TOP : y % LCD_CARD, y < 0 ? NULL : &card[y / LCD_CARD]);
+            draw_row(&row[1], y < 0 ? y + LCD_TOP : y % LCD_CARD, y < 0 ? NULL : &card[y / LCD_CARD], FACE_WAIT);
             assert(!row[0] && !row[LCD_WIDTH + 1]);
         }
     }

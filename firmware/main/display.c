@@ -70,7 +70,7 @@ static bool transfer(int dc, const void *src, size_t length)
 
 static bool cmd(uint8_t code) { return transfer(0, &code, 1); }
 
-static bool render(int top, int height, const lcd_card_t *card)
+static bool render(int top, int height, const lcd_card_t *card, face_t face)
 {
     uint16_t line[LCD_WIDTH];
     unsigned first = top + 40, end = first + height - 1;
@@ -81,7 +81,7 @@ static bool render(int top, int height, const lcd_card_t *card)
         !cmd(0x2a) || !transfer(1, col, 4) || !cmd(0x2b) ||
         !transfer(1, row, 4) || !cmd(0x2c)) return false;
     for (int y = 0; y < height; ++y) {
-        draw_row(line, y, card);
+        draw_row(line, y, card, face);
         if (!transfer(1, line, sizeof(line))) return false;
     }
     return gpio_set_level(CS, 1) == ESP_OK;
@@ -108,7 +108,7 @@ static bool start_panel(void)
     const uint8_t rgb565 = 0x55, bgr = 0x08;
     return gpio_set_level(CS, 0) == ESP_OK && cmd(0x3a) && transfer(1, &rgb565, 1)
         && cmd(0x36) && transfer(1, &bgr, 1)
-        && cmd(0x21) && cmd(0x13) && render(0, LCD_TOP, NULL);
+        && cmd(0x21) && cmd(0x13) && render(0, LCD_TOP, NULL, FACE_WAIT);
 }
 
 static void dashboard(void *pmic)
@@ -126,6 +126,7 @@ static void dashboard(void *pmic)
 #else
     int previous[] = {-1, -1, -1};
 #endif
+    face_t shown = FACE_WAIT;
     for (;;) {
 #if STICK_LAN_MOTION
         lcd_relay_t next;
@@ -134,12 +135,13 @@ static void dashboard(void *pmic)
             continue;
         }
         bool usb = atomic_load(&usb_ready);
+        face_t face = relay_face(&next, usb);
         unsigned changed = relay_changes(&previous, &next, previous_usb, usb);
         for (int i = 0; i < 3; ++i) {
             if (!(changed & (1u << i))) continue;
             char text[16];
             lcd_card_t card = relay_card(i, &next, usb, text);
-            if (!render(LCD_TOP + LCD_CARD * i, LCD_CARD, &card)) goto failed;
+            if (!render(LCD_TOP + LCD_CARD * i, LCD_CARD, &card, face)) goto failed;
         }
         previous = next;
         previous_usb = usb;
@@ -152,13 +154,20 @@ static void dashboard(void *pmic)
         bool joined = esp_wifi_ap_get_sta_list(&clients) == ESP_OK && clients.num != 0;
 #endif
         int state[] = {joined, atomic_load(&usb_ready), atomic_load(&read_state)};
+        face_t face = state[2] == LCD_ERROR ? FACE_FAULT :
+                      !joined || !state[1] ? FACE_WAIT :
+                      state[2] == LCD_READING ? FACE_LOOK : FACE_READY;
         for (int i = 0; i < 3; ++i) {
             if (previous[i] == state[i]) continue;
             lcd_card_t card = card_for(i, state[0], state[1], state[2]);
-            if (!render(LCD_TOP + LCD_CARD * i, LCD_CARD, &card)) goto failed;
+            if (!render(LCD_TOP + LCD_CARD * i, LCD_CARD, &card, face)) goto failed;
             previous[i] = state[i];
         }
 #endif
+        if (face != shown) {
+            if (!render(0, LCD_TOP, NULL, face)) goto failed;
+            shown = face;
+        }
         if (!status) {
             if (gpio_set_level(CS, 0) != ESP_OK || !cmd(0x29) ||
                 gpio_set_level(CS, 1) != ESP_OK || gpio_set_level(BL, 1) != ESP_OK) goto failed;

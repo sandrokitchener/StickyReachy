@@ -3,7 +3,7 @@
 #include <string.h>
 #include "display.h"
 
-enum { LCD_WIDTH = 135, LCD_HEIGHT = 240, LCD_TOP = 42, LCD_CARD = 66 };
+enum { LCD_WIDTH = 135, LCD_HEIGHT = 240, LCD_TOP = 90, LCD_CARD = 50 };
 enum { NAVY = 0x0864, PANEL = 0x10e6, WHITE = 0xffff, PALE = 0xadbc,
        MINT = 0x4fd7, GOLD = 0xfe0a, RED = 0xfaaa, BLUE = 0x65ff };
 
@@ -58,6 +58,8 @@ static lcd_card_t card_for(unsigned i, bool wifi, bool usb, lcd_read_t last)
 }
 
 #endif
+
+#include "display_face.h"
 
 // Five columns per glyph, bit 0 at the top. Only the dashboard alphabet.
 static const uint8_t font[][5] = {
@@ -115,23 +117,23 @@ static void draw_text_row(uint16_t *line, int y, const char *s, int scale, uint1
 }
 
 // Draw a single physical scanline at a time. No framebuffer or heap.
-static void draw_row(uint16_t *line, int y, const lcd_card_t *card)
+static void draw_row(uint16_t *line, int y, const lcd_card_t *card, face_t face)
 {
     for (int x = 0; x < LCD_WIDTH; ++x) line[x] = NAVY;
     if (!card) {
-        draw_text_row(line, y - 10, "REACHY", 3, WHITE);
+        face_row(line, y, face);
     } else {
         if (y < LCD_CARD - 6) {
             int inset = (y < 3 || y >= LCD_CARD - 9) ? 9 : 6;
             for (int x = inset; x < LCD_WIDTH - inset; ++x)
                 line[x] = y >= LCD_CARD - 9 ? card->color : PANEL;
         }
-        draw_text_row(line, y - 9, card->label, 2, PALE);
+        draw_text_row(line, y - 5, card->label, 2, PALE);
         // Keep the common short IPv4 address large. Even a 15-character
         // address fits at single width with the same 14-pixel height.
-        if (y >= 32 && y < 46) {
+        if (y >= 23 && y < 37) {
             bool narrow = strlen(card->value) > 10;
-            draw_text_row(line, narrow ? (y-32)/2 : y-32, card->value, narrow ? 1 : 2, card->color);
+            draw_text_row(line, narrow ? (y-23)/2 : y-23, card->value, narrow ? 1 : 2, card->color);
         }
     }
     for (int x = 0; x < LCD_WIDTH; ++x) line[x] = (line[x] << 8) | (line[x] >> 8);
