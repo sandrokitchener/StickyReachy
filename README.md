@@ -16,7 +16,10 @@
   &nbsp; <a href="#meet-the-sticks3">Hardware</a> · <a href="#read-the-face">Expressions</a> · <a href="#first-run">Setup</a> · <a href="#build-on-windows-x64">Build</a> · <a href="#star-history">Star history</a>
 </p>
 
-The StickS3 plugs into a powered dock next to Reachy. Your PC sends motion commands over Wi-Fi, and the Stick passes them to the robot over USB. The desktop app guides you through flashing, pairing and playing the original animations.
+> [!IMPORTANT]
+> **A powered USB dock is required.** Choose a dock with its own power input and a USB data port. A charge-only cable won’t carry motor commands.
+
+The StickS3 plugs into the dock next to Reachy. Your PC sends motion commands over Wi-Fi, and the Stick passes them to the robot over USB. The desktop app guides you through flashing, pairing and playing the original animations.
 
 
 Sticky Reachy is an independent community project built on [Pollen Robotics’ Reachy Mini](https://github.com/pollen-robotics/reachy_mini) and [M5Stack’s StickS3](https://docs.m5stack.com/en/core/StickS3). [Meet the teams behind the hardware, software and animations](#credits).
@@ -58,7 +61,7 @@ The animated Stick above is a mockup. These are the actual 135 × 240 pixel layo
 1. Install the Windows MSI and open **Sticky Reachy Standalone**. Allow internet access for the first download of USB tools, runtime dependencies and animations.
 2. Connect a spare StickS3 directly to the PC with a USB data cable. Select **Find StickS3** and verify the selected device. Flashing replaces its firmware and settings. Keep any existing working device separate.
 3. Enter the name and password of a trusted 2.4 GHz WPA2 network. Confirm the device and choose **Flash StickS3**. Leave USB connected until verification completes.
-4. Move the StickS3 to the powered dock. Connect the Lite with its USB data cable and power it on. Keep the computer on the same network and choose **Run Sticky Reachy**.
+4. Connect the **powered USB dock** to its power supply. Unplug the StickS3 from the PC and plug it into the dock. Connect the Lite to the dock’s USB data port and power on the Lite. Keep the computer on the same network and choose **Run Sticky Reachy**.
 5. On subsequent launches the app uses the saved pairing. To change networks, reconnect the paired Stick over USB and choose **Update paired Stick Wi-Fi**.
 
 Connection leaves the motors off. Keep the robot clear of obstacles and wait for the app to prompt you before holding blue A for 1–3 seconds and releasing. Enable motors only when ready to move. Disable motors before releasing control.
