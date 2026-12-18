@@ -72,6 +72,19 @@ The animated Stick above is a mockup. These are the actual 135 × 240 pixel layo
 4. Connect the **powered USB dock** to its power supply. Unplug the StickS3 from the PC and plug it into the dock. Connect the Lite to the dock’s USB data port and power on the Lite. Keep the computer on the same network and choose **Run Sticky Reachy**.
 5. On subsequent launches the app uses the saved pairing. To change networks, reconnect the paired Stick over USB and choose **Update paired Stick Wi-Fi**.
 
+### If the dock takes time to connect
+
+Leave the powered dock connected for about 35 seconds. When the Stick sees
+power but no USB devices, the paired firmware can rescan up to three times.
+It waits 3, 8 and 20 seconds between attempts. The first recovery shortens
+the USB attach delay to 110 ms. Recovery skips a busy bus, a live motor
+session or a pending stop. It never enables motors.
+
+The authenticated `/status` response includes `root_connected` (the current
+USB connection signal) and `usb_retries` (successful controller resets since
+boot). A brief connection signal alone does not mean Reachy is ready. Check
+`usb_connected` for the motor interface.
+
 ## Play an expression
 
 Connection leaves the motors off. Clear the area around Reachy, release the blue A button and click **Enable motors** once. Wait for **TORQUE ON**. Open **Expressions** and choose a movement. You can play more expressions without enabling again.

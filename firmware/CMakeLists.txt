@@ -35,4 +35,7 @@ list(REMOVE_ITEM cdc_sources "${cdc_host}")
 set_property(TARGET ${cdc_target} PROPERTY SOURCES ${cdc_sources} "${local_cdc}")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${cdc_host}")
 
-
+# Patch only the paired standalone build, never the shared ESP-IDF installation.
+if(SDKCONFIG MATCHES "sdkconfig[.]relay-paired$")
+    include(cmake/empty_port_recovery.cmake)
+endif()

@@ -211,8 +211,19 @@ static int pmic_voltage_mv(uint8_t reg)
     return reading[0] | ((int)reading[1] << 8);
 }
 
+#if STICK_PAIRED
+#include "usb_recovery.h"
+extern esp_err_t stick_retry_empty_port(void);
+extern bool stick_root_connected(void);
+static bool usb_recovery_idle(void);
+static atomic_uint usb_retries;
+#endif
+
 static void usb_events(void *arg)
 {
+#if STICK_PAIRED
+    usb_recovery_t recovery = {0};
+#endif
     int previous = -2;
     for (;;) {
         const int count = configured_devices(0);
@@ -222,7 +233,27 @@ static void usb_events(void *arg)
         }
         previous = count;
         uint32_t flags;
+#if STICK_PAIRED
+        if (count > 0) recovery = (usb_recovery_t){0};
+        esp_err_t result = usb_host_lib_handle_events(count == 0 ? pdMS_TO_TICKS(150) : portMAX_DELAY, &flags);
+        if (result == ESP_ERR_TIMEOUT && count == 0) {
+            usb_host_lib_info_t info;
+            bool empty = usb_host_lib_info(&info) == ESP_OK && !info.num_devices;
+            int mv = empty ? pmic_voltage_mv(0x24) : -1;
+            if (usb_retry_due(&recovery, xTaskGetTickCount() * portTICK_PERIOD_MS,
+                              mv, empty && usb_recovery_idle())) {
+                esp_err_t err = stick_retry_empty_port();
+                if (err == ESP_OK) usb_retries++;
+                record_usb("rescan", err, NULL);
+            }
+        } else {
+            // Failed attaches may recur faster than the retry delay. Preserve
+            // elapsed time across events, but retry only on a quiet, empty bus.
+            ESP_ERROR_CHECK(result);
+        }
+#else
         ESP_ERROR_CHECK(usb_host_lib_handle_events(portMAX_DELAY, &flags));
+#endif
     }
 }
 
@@ -307,6 +338,16 @@ static const char *send_antenna(uint8_t id, dxl_operation_t op, int32_t value);
 #endif
 #if STICK_DXL_READ_RELAY || STICK_DXL_MOTION_RELAY
 #include "relay_tcp.h"
+#endif
+
+#if STICK_PAIRED
+static bool usb_recovery_idle(void)
+{
+    if (!xSemaphoreTake(bus, 0)) return false;
+    bool idle = !serial && !target_address && !engine.online && engine.policy.phase == MOTION_IDLE;
+    xSemaphoreGive(bus);
+    return idle;
+}
 #endif
 
 #if STICK_LAN_MOTION
@@ -777,6 +818,9 @@ static esp_err_t handle(httpd_req_t *req)
 #endif
                  "\"devices_seen\":%u,\"last_device\":\"%04x:%04x\","
                  "\"usb_error\":\"%s\",\"rx_bytes\":%u,\"failed_queries\":%u,\"lcd_status\":\"%s\","
+#if STICK_PAIRED
+                 "\"usb_retries\":%u,\"root_connected\":%s,"
+#endif
                  "\"usb_input_mv\":%s,\"configured_devices\":%s,\"motor_only\":true,"
                  "\"usb_device_objects\":%s,\"serial_settle_ms\":%u,\"uptime_ms\":%u,\"usb_events\":[",
 #if STICK_DXL_MOTION_RELAY
@@ -800,6 +844,9 @@ static esp_err_t handle(httpd_req_t *req)
 #endif
                  atomic_load(&seen), last >> 16, last & 65535,
                  esp_err_to_name(usb_error), atomic_load(&rx_bytes), atomic_load(&failures), display_status(),
+#if STICK_PAIRED
+                 (unsigned)usb_retries, boolean(stick_root_connected()),
+#endif
                  voltage, configured, objects, (unsigned)SERIAL_SETTLE_MS,
                  snapshot_ms);
 #if !STICK_DXL_MOTION_RELAY
