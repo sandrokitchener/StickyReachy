@@ -12,6 +12,8 @@ typedef struct {
     unsigned motor;
 } lcd_relay_t;
 bool display_snapshot(lcd_relay_t *out);
+typedef struct { unsigned centivolts; bool charging; } lcd_power_t;
+lcd_power_t display_power(void);
 #endif
 
 typedef enum { LCD_IDLE, LCD_READING, LCD_OK, LCD_ERROR } lcd_read_t;

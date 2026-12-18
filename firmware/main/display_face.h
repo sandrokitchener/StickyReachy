@@ -18,6 +18,38 @@ static face_t relay_face(const lcd_relay_t *s, bool usb)
 }
 #endif
 
+// One step per existing 100 ms dashboard tick. Holds cost no SPI traffic.
+enum { IDLE_PERIOD = 80 };
+typedef struct {
+    face_t face;
+    int8_t gaze, left, right;
+    uint8_t blink;
+    unsigned centivolts;
+    bool charging;
+} face_frame_t;
+
+static face_frame_t idle_frame(face_t face, unsigned tick)
+{
+    face_frame_t f = {.face = face};
+    if (face != FACE_LOOK && face != FACE_READY && face != FACE_WAIT) return f;
+    unsigned t = tick % IDLE_PERIOD;
+    // The nearer antenna leads the glance. The other follows a beat later.
+    static const int8_t flick[] = {-4,-9,-8,-4,1,2,0};
+    if (t >= 13 && t < 20) f.left = flick[t-13];
+    if (t >= 15 && t < 22) f.right = flick[t-15] / 2;
+    if (t >= 50 && t < 57) f.right = flick[t-50];
+    if (face == FACE_WAIT) return f;
+    int rest = face == FACE_LOOK ? 4 : 0;
+    f.gaze = rest;
+    if (t == 13 || t == 25) f.gaze = (rest-5)/2;
+    if (t >= 14 && t < 25) f.gaze = -5;
+    if (t == 50 || t == 60) f.gaze = (rest+5)/2;
+    if (t >= 51 && t < 60) f.gaze = 5;
+    if (t == 28 || t == 30 || t == 68 || t == 70) f.blink = 1;
+    if (t == 29 || t == 69) f.blink = 2;
+    return f;
+}
+
 static void face_span(uint16_t *line, int center, int radius, uint16_t color)
 {
     for (int x = center - radius; x <= center + radius; ++x) line[x] = color;
@@ -31,8 +63,9 @@ static void face_disc(uint16_t *line, int x, int dy, int r, uint16_t color)
     face_span(line, x, r, color);
 }
 
-static void face_row(uint16_t *line, int y, face_t face)
+static void face_row(uint16_t *line, int y, face_frame_t f)
 {
+    face_t face = f.face;
     static const uint16_t accent[] = {GOLD, BLUE, MINT, GOLD, MINT, GOLD, RED};
     uint16_t tint = accent[face];
     int dy = y - 54;
@@ -48,8 +81,9 @@ static void face_row(uint16_t *line, int y, face_t face)
     for (int side = -1; side <= 1; side += 2) {
         int tilt = face == FACE_WAIT || face == FACE_FAULT ? 20 :
                    face == FACE_ARMED ? 0 : face == FACE_LOOK && side < 0 ? 15 : 6;
+        tilt += side < 0 ? f.left : f.right;
         int tip = 67 + side * (32 + tilt);
-        int top = tilt == 20 ? 15 : tilt == 15 ? 10 : 6;
+        int top = 6 + tilt*tilt/44;
         if (y >= top && y <= 30) {
             int stem = tip - side * tilt * (y - top) / (30 - top);
             face_span(line, stem, 2, WHITE);
@@ -83,7 +117,12 @@ static void face_row(uint16_t *line, int y, face_t face)
             }
             break;
         default:
-            if (face == FACE_LOOK) x += 5;
+            if (f.blink == 2) {
+                if (distance <= 1) face_span(line, x, 8, tint);
+                break;
+            }
+            if (f.blink && distance > 3) break;
+            x += f.gaze;
             face_disc(line, x, dy, face == FACE_ARMED ? 10 : 7, tint);
             face_disc(line, x, dy, face == FACE_ARMED ? 7 : 4, NAVY);
             face_disc(line, x-3, dy+4, 3, WHITE);

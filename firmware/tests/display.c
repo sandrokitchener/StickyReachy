@@ -16,9 +16,18 @@ int main(void)
     assert(LCD_TOP + 3 * LCD_CARD == LCD_HEIGHT);
     for (int face = FACE_WAIT; face <= FACE_FAULT; ++face) {
         uint16_t row[LCD_WIDTH + 2] = {0};
-        for (int y = 0; y < LCD_TOP; ++y) {
-            draw_row(row+1, y, NULL, face);
-            assert(!row[0] && !row[LCD_WIDTH+1]);
+        for (int t = 0; t < IDLE_PERIOD; ++t) {
+            face_frame_t frame = idle_frame(face, t);
+            if (face >= FACE_ARMED)
+                assert(!frame.left && !frame.right && !frame.gaze && !frame.blink);
+            else {
+                frame.centivolts = 409;
+                frame.charging = true;
+            }
+            for (int y = 0; y < LCD_TOP; ++y) {
+                draw_row(row+1, y, NULL, frame);
+                assert(!row[0] && !row[LCD_WIDTH+1]);
+            }
         }
     }
 #if STICK_LAN_MOTION
@@ -76,7 +85,7 @@ int main(void)
                 if (i==2) assert(!strcmp(card.value,next.failure ? next.failure : next.state));
                 uint16_t row[LCD_WIDTH+2]={0};
                 for (int y=0; y<LCD_CARD; ++y) {
-                    draw_row(row+1,y,&card,relay_face(&next,j%2));
+                    draw_row(row+1,y,&card,idle_frame(relay_face(&next,j%2),0));
                     assert(!row[0] && !row[LCD_WIDTH+1]);
                     if(y==23) {
                         bool ink=false;
@@ -102,7 +111,7 @@ int main(void)
         assert(!strcmp(card[2].value, values[bits >> 2]));
         uint16_t row[LCD_WIDTH + 2] = {0};
         for (int y = -LCD_TOP; y < LCD_HEIGHT - LCD_TOP; ++y) {
-            draw_row(&row[1], y < 0 ? y + LCD_TOP : y % LCD_CARD, y < 0 ? NULL : &card[y / LCD_CARD], FACE_WAIT);
+            draw_row(&row[1], y < 0 ? y + LCD_TOP : y % LCD_CARD, y < 0 ? NULL : &card[y / LCD_CARD], idle_frame(FACE_WAIT,0));
             assert(!row[0] && !row[LCD_WIDTH + 1]);
         }
     }

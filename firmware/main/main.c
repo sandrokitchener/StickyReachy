@@ -528,6 +528,26 @@ static esp_err_t reject(httpd_req_t *req, const char *status, const char *messag
 
 static const char *boolean(bool flag) { return flag ? "true" : "false"; }
 
+static int charger_state(void)
+{
+    uint8_t direction, function, inputs;
+    if (pmic_read(0x10, &direction, 1) && !(direction & 1) &&
+        pmic_read(0x16, &function, 1) && !(function & 3) &&
+        pmic_read(0x12, &inputs, 1)) {
+        return !(inputs & 1);
+    }
+    return -1;
+}
+
+#if STICK_LAN_MOTION
+lcd_power_t display_power(void)
+{
+    int mv = pmic_voltage_mv(0x22);
+    if (mv <= 0 || mv >= 9995) return (lcd_power_t){0};
+    return (lcd_power_t){.centivolts = (mv + 5) / 10, .charging = charger_state() == 1};
+}
+#endif
+
 static esp_err_t power_report(httpd_req_t *req)
 {
     // M5PM1 battery voltage and USB VIN in mV. K150 charge status is PYG0,
@@ -536,13 +556,8 @@ static esp_err_t power_report(httpd_req_t *req)
     int vin_mv = pmic_voltage_mv(0x24), battery_mv = pmic_voltage_mv(0x22);
     if (vin_mv >= 0) snprintf(usb, sizeof(usb), "%d", vin_mv);
     if (battery_mv > 0) snprintf(battery, sizeof(battery), "%d", battery_mv);
-    const char *charger_active = "null";
-    uint8_t direction, function, inputs;
-    if (pmic_read(0x10, &direction, 1) && !(direction & 1) &&
-        pmic_read(0x16, &function, 1) && !(function & 3) &&
-        pmic_read(0x12, &inputs, 1)) {
-        charger_active = boolean(!(inputs & 1));
-    }
+    int charging = charger_state();
+    const char *charger_active = charging < 0 ? "null" : boolean(charging);
     char reply[96];
     snprintf(reply, sizeof(reply),
              "{\"usb_input_mv\":%s,\"battery_mv\":%s,\"charger_active\":%s}",

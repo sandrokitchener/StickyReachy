@@ -117,11 +117,21 @@ static void draw_text_row(uint16_t *line, int y, const char *s, int scale, uint1
 }
 
 // Draw a single physical scanline at a time. No framebuffer or heap.
-static void draw_row(uint16_t *line, int y, const lcd_card_t *card, face_t face)
+static void draw_row(uint16_t *line, int y, const lcd_card_t *card, face_frame_t frame)
 {
     for (int x = 0; x < LCD_WIDTH; ++x) line[x] = NAVY;
     if (!card) {
-        face_row(line, y, face);
+        face_row(line, y, frame);
+        if (frame.centivolts && y >= 11 && y < 18) {
+            unsigned v = frame.centivolts;
+            char label[] = {'0'+v/100, '.', '0'+v/10%10, '0'+v%10, 'V', 0};
+            draw_text_row(line, y-11, label, 1, PALE);
+            if (frame.charging) {
+                static const uint8_t bolt[] = {6,6,3,15,12,6,2};
+                for (int i=0; i<4; ++i)
+                    if (bolt[y-11] & (1u << i)) line[45+i] = GOLD;
+            }
+        }
     } else {
         if (y < LCD_CARD - 6) {
             int inset = (y < 3 || y >= LCD_CARD - 9) ? 9 : 6;

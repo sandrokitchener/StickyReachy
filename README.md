@@ -41,6 +41,14 @@ You’ll need a **Reachy Mini Lite**, a **StickS3**, a **powered USB dock** and 
 
 ## Read the face
 
+<p align="center">
+  <img src="docs/assets/stick-idle.gif" width="162" alt="An idle Reachy glances sideways, twitches its antennae and blinks. A lightning bolt beside 4.09 V indicates charging.">
+</p>
+
+While Reachy waits for a session, the little face looks around, blinks and flicks its antennae. Only the pixels move. The animation pauses during motor preparation, motion, stopping and faults.
+
+The number between the antennae is the **StickS3 battery voltage**. A lightning bolt means the Stick is charging. The display checks power locally about every ten seconds while idle. It hides the reading if the power chip is unavailable.
+
 ![Seven firmware screens from left to right showing waiting, no session, connected, armed, torque on, stopping and a timeout on motor 13](docs/assets/stick-faces.png)
 
 The animated Stick above is a mockup. These are the actual 135 × 240 pixel layouts rendered by the firmware with sample data.
