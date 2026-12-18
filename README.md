@@ -4,6 +4,11 @@ Turn a wired Reachy Mini Lite into a Wi-Fi robot using an M5Stack StickS3, a pow
 
 Sticky Reachy is an independent community project built on [Pollen Robotics’ Reachy Mini](https://github.com/pollen-robotics/reachy_mini) and [M5Stack’s StickS3](https://docs.m5stack.com/en/core/StickS3). [Meet the teams behind the hardware, software and animations](#credits).
 
+<p align="center">
+  <a href="https://bringthebots.com/"><img src="docs/assets/bring-the-bots-logo.png" width="150" alt="Bring the Bots by Robotainment LLC"></a><br>
+  Sponsored by <a href="https://bringthebots.com/"><strong>Robotainment LLC</strong></a>
+</p>
+
 ## First run
 
 1. Install the Windows MSI and open **Sticky Reachy Standalone**. Allow internet access for the first download of USB tools, runtime dependencies and animations.
