@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 
 from .lan_diagnostics import discover
 from .sticky_gateway import StickyGateway
@@ -122,18 +123,33 @@ def read_endpoint(address, interface, token, path):
         conn.close()
 
 
-def validate_status(status, address, mac, *, session):
+def validate_status(status, address, mac, *, session, waiting_for_usb=False):
     expected = {'network_mode': 'station', 'station_ip': str(address), 'station_mac': mac,
                 'usb_connected': True, 'motor_only': True, 'dxl_tcp_motion': True,
                 'read_only': False, 'motion_session': session, 'motion_stop_pending': False}
     invalid = [key for key, value in expected.items()
                if type(status.get(key)) is not type(value) or status.get(key) != value]
     invalid += [key for key in ('motion_armed', 'motion_active') if type(status.get(key)) is not bool]
+    if waiting_for_usb and invalid == ['usb_connected'] and status.get('usb_connected') is False:
+        invalid.clear()
     if invalid:
         raise StickyStatusError('invalid fields: ' + ', '.join(invalid))
     if not session and (status['motion_armed'] or status['motion_active']):
         raise StickyStatusError('existing motion authorization')
     return status
+
+
+def wait_for_dock(address, interface, token, mac):
+    """Allow a cold dock to finish USB enumeration before the first session."""
+    deadline = time.monotonic() + 40
+    while True:
+        status = read_endpoint(address, interface, token, '/status')
+        validate_status(status, address, mac, session=False, waiting_for_usb=True)
+        if status['usb_connected']:
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError('The powered dock did not detect Reachy')
+        time.sleep(1)
 
 
 def last_session_failure(status, previous, address, mac):
@@ -511,11 +527,10 @@ def main():
             raise ValueError('Invalid private interface or station MAC')
         access = load_access(args.credentials)
         isolated = args.extension_dir.resolve(strict=True)
-        address = discover(args.interface, mac, access.dxl_token.encode('ascii'))
+        address = discover(args.interface, mac, access.dxl_token.encode('ascii'), timeout=30)
         if not address.is_private or address not in args.interface.network:
             raise ValueError('Discovered address is outside the selected private LAN')
-        validate_status(read_endpoint(address, args.interface, access.http_token, '/status'),
-                        address, mac, session=False)
+        wait_for_dock(address, args.interface, access.http_token, mac)
     except (OSError, ValueError, RuntimeError):
         parser.exit(1, 'Sticky discovery or validation failed. Check the private configuration and LAN.\n')
     if version('reachy-mini') != '1.9.0':

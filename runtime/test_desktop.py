@@ -11,6 +11,45 @@ from sticky.sticky_gateway import StickyGateway
 from sticky.sticky_motion_daemon import DESKTOP_PORT, serve
 
 
+class DockStartupTests(unittest.TestCase):
+    def setUp(self):
+        self.status = dict(network_mode='station', station_ip='192.168.1.5', station_mac='paired',
+                           usb_connected=False, motor_only=True, dxl_tcp_motion=True,
+                           read_only=False, motion_session=False, motion_stop_pending=False,
+                           motion_armed=False, motion_active=False)
+
+    def wait(self):
+        from sticky.sticky_motion_daemon import wait_for_dock
+        wait_for_dock('192.168.1.5', 'interface', 'token', 'paired')
+
+    @patch('sticky.sticky_motion_daemon.time.sleep')
+    @patch('sticky.sticky_motion_daemon.read_endpoint')
+    def test_cold_dock(self, read, sleep):
+        read.side_effect = [self.status, {**self.status, 'usb_connected': True}]
+        self.wait()
+        sleep.assert_called_once_with(1)
+        self.assertEqual(read.call_count, 2)
+
+    @patch('sticky.sticky_motion_daemon.time.sleep')
+    @patch('sticky.sticky_motion_daemon.read_endpoint')
+    def test_no_wait_on_unsafe_or_invalid_status(self, read, sleep):
+        from sticky.sticky_motion_daemon import StickyStatusError
+        for key, value in [('motion_session', True), ('motion_stop_pending', True),
+                           ('motion_armed', True), ('motion_active', True),
+                           ('station_mac', 'other'), ('usb_connected', 0)]:
+            read.return_value = {**self.status, key: value}
+            with self.subTest(key=key), self.assertRaises(StickyStatusError):
+                self.wait()
+        sleep.assert_not_called()
+
+    @patch('sticky.sticky_motion_daemon.time.monotonic', side_effect=[0, 41])
+    @patch('sticky.sticky_motion_daemon.read_endpoint')
+    def test_wait_is_bounded(self, read, clock):
+        read.return_value = self.status
+        with self.assertRaises(TimeoutError):
+            self.wait()
+
+
 class DesktopTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.state = dict(armed=False, motors_enabled=False)

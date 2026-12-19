@@ -6,9 +6,15 @@
 
 <h1 align="center">Sticky Reachy Standalone</h1>
 
+<h2 align="center">Sponsored by <a href="https://bringthebots.com/">Robotainment LLC</a></h2>
+<p align="center">
+  <a href="https://bringthebots.com/"><img src="docs/assets/bring-the-bots-logo.png" width="210" alt="Bring the Bots by Robotainment LLC"></a>
+</p>
+
 <p align="center">
   <strong>Give your wired Reachy Mini Lite a Wi-Fi connection and a second little face.</strong><br>
-  Windows x64 preview · M5Stack StickS3 · 2.4 GHz Wi-Fi
+  Windows x64 preview · M5Stack StickS3 · 2.4 GHz Wi-Fi<br>
+  <a href="https://github.com/sandrokitchener/StickyReachy/releases/download/v0.9.36/Sticky-Reachy-Standalone-0.9.36-x64.msi"><strong>Download Sticky Reachy 0.9.36 for Windows</strong></a>
 </p>
 
 <p align="center">
@@ -23,11 +29,6 @@ The StickS3 plugs into the dock next to Reachy. Your PC sends motion commands ov
 
 
 Sticky Reachy is an independent community project built on [Pollen Robotics’ Reachy Mini](https://github.com/pollen-robotics/reachy_mini) and [M5Stack’s StickS3](https://docs.m5stack.com/en/core/StickS3). [Meet the teams behind the hardware, software and animations](#credits).
-
-<p align="center">
-  <a href="https://bringthebots.com/"><img src="docs/assets/bring-the-bots-logo.png" width="95" alt="Bring the Bots by Robotainment LLC"></a><br>
-  Sponsored by <a href="https://bringthebots.com/"><strong>Robotainment LLC</strong></a>
-</p>
 
 ## Meet the StickS3
 
@@ -64,13 +65,23 @@ The animated Stick above is a mockup. These are the actual 135 × 240 pixel layo
 | Red crosses | Check the last row for the fault and motor ID, when available. |
 
 
+## Daily use
+
+Power the dock and Reachy, then open **Sticky Reachy Standalone**. The app starts its own service, finds the paired Stick over Wi-Fi and opens the controls. No separate robot app, server or terminal is required.
+
+When Reachy has room to move, click **Enable motors** once. Choose **Expressions** to play a movement. Press **A** to stop. This app controls motion only.
+
+If the dock is slow to appear, leave it plugged in while the app checks. Choose **Reconnect** if the connection fails. Use **Stick settings** for Wi-Fi changes and diagnostics. Use the gear menu for other connection modes.
+
 ## First run
 
-1. Install the Windows MSI and open **Sticky Reachy Standalone**. Allow internet access for the first download of USB tools, runtime dependencies and animations.
-2. Connect a spare StickS3 directly to the PC with a USB data cable. Select **Find StickS3** and verify the selected device. Flashing replaces its firmware and settings. Keep any existing working device separate.
+**Already using 0.9.35?** Keep your existing installation if your Stick runs STICKY-DXL/2. This preview requires STICKY-DXL/3. The Wi-Fi update only changes network settings. In-place firmware upgrades for previously paired Sticks are not supported.
+
+1. Download the [Windows x64 installer](https://github.com/sandrokitchener/StickyReachy/releases/tag/v0.9.36) and install the MSI. Open **Sticky Reachy Standalone**. Allow internet access for the first download of USB tools, runtime dependencies and animations.
+2. Connect the StickS3 you want to provision directly to the PC with a USB data cable. Select **Find StickS3** and verify the selected device. Flashing replaces its firmware and settings. Use a dedicated StickS3 and leave any other Stick disconnected.
 3. Enter the name and password of a trusted 2.4 GHz WPA2 network. Confirm the device and choose **Flash StickS3**. Leave USB connected until verification completes.
 4. Connect the **powered USB dock** to its power supply. Unplug the StickS3 from the PC and plug it into the dock. Connect the Lite to the dock’s USB data port and power on the Lite. Keep the computer on the same network and choose **Run Sticky Reachy**.
-5. On subsequent launches the app uses the saved pairing. To change networks, reconnect the paired Stick over USB and choose **Update paired Stick Wi-Fi**.
+5. On subsequent launches the app uses the saved pairing. To change networks, reconnect the paired Stick over USB and open **Stick settings**, stop the service if running and choose **Update paired Stick Wi-Fi**.
 
 ### If the dock takes time to connect
 

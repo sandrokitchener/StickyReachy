@@ -315,6 +315,7 @@ export default function FindingRobotView() {
   const { showToast } = useToast();
 
   // Settings menu for environment reset
+  const [advanced, setAdvanced] = useState(false);
   const [settingsAnchor, setSettingsAnchor] = useState<HTMLElement | null>(null);
   const [isResetting, setIsResetting] = useState<boolean>(false);
   const [pendingReset, setPendingReset] = useState<'apps' | 'full' | null>(null); // 'apps' | 'full' | null
@@ -565,6 +566,7 @@ export default function FindingRobotView() {
     >
       {/* Settings gear icon (top-right) */}
       <IconButton
+        aria-label="Settings"
         onClick={(e: React.MouseEvent<HTMLButtonElement>) => setSettingsAnchor(e.currentTarget)}
         disabled={isResetting}
         sx={{
@@ -605,6 +607,12 @@ export default function FindingRobotView() {
           },
         }}
       >
+        <MenuItem onClick={() => {
+          setAdvanced(value => !value);
+          setSettingsAnchor(null);
+        }}>
+          {advanced ? 'Back to Sticky Reachy' : 'Other connection modes'}
+        </MenuItem>
         <Box sx={{ px: 1.5, pt: 0.75, pb: 0.75 }}>
           <Typography
             sx={{
@@ -778,9 +786,18 @@ export default function FindingRobotView() {
             textAlign: 'center',
           }}
         >
-          Connect to Reachy
+          {advanced ? 'Connect to Reachy' : 'Sticky Reachy'}
         </Typography>
 
+        <StickyReachySetup
+          advanced={advanced}
+          available={externalDaemonAvailable}
+          probeDaemon={probeExternalDaemon}
+          connectExternal={handleConnectExternal}
+          disabled={isBusy}
+        />
+
+        {advanced && <>
         {/* Subtitle - scanning status */}
         <Typography
           sx={{
@@ -902,13 +919,6 @@ export default function FindingRobotView() {
             disabled={isBusy}
           />
         </Box>
-
-        <StickyReachySetup
-          available={externalDaemonAvailable}
-          probeDaemon={probeExternalDaemon}
-          connectExternal={handleConnectExternal}
-          disabled={isBusy}
-        />
 
         {/* WiFi robot selector - shown when WiFi selected and 2+ robots */}
         {selectedMode === ConnectionMode.WIFI && wifiRobots.robots.length > 1 && (
@@ -1090,6 +1100,7 @@ export default function FindingRobotView() {
             Troubleshooting
           </Box>
         </Box>
+        </>}
       </Box>
     </Box>
   );

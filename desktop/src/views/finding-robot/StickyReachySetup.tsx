@@ -12,11 +12,13 @@ import {
   DialogContent,
   DialogTitle,
   FormControlLabel,
+  LinearProgress,
   Typography,
 } from '@mui/material';
 import { canConnectSticky, parseStickyStatus, type StickyStatus } from '../../utils/stickyReachy';
 
 type Props = {
+  advanced: boolean;
   available: boolean;
   probeDaemon: () => Promise<boolean>;
   connectExternal: () => Promise<boolean>;
@@ -49,6 +51,7 @@ async function readStickyStatus() {
 let launchHandled = false;
 
 export default function StickyReachySetup({
+  advanced,
   available,
   probeDaemon,
   connectExternal,
@@ -63,13 +66,27 @@ export default function StickyReachySetup({
   const [allowSimulation, setAllowSimulation] = useState(false);
   const [service, setService] = useState<Service | null>(null);
   const [starting, setStarting] = useState(false);
+  const [slow, setSlow] = useState(false);
 
   useEffect(() => {
-    if (starting || (!open && launchHandled)) return;
+    if (!service?.running || service.stopping || advanced || starting || launchHandled) {
+      setSlow(false);
+      return;
+    }
+    const timeout = setTimeout(() => setSlow(true), 75000);
+    return () => clearTimeout(timeout);
+  }, [service?.running, service?.stopping, advanced, starting]);
+
+  useEffect(() => {
+    if (starting || advanced) return;
     let closed = false;
     const refresh = async () => {
       const state = await invoke<Service>('sticky_service_status').catch(() => null);
-      if (closed || !state) return;
+      if (closed) return;
+      if (!state) {
+        setMessage('Could not check the local service. Reopen Sticky Reachy.');
+        return;
+      }
       setService(state);
       if (!launchHandled && !state.configured && state.supported) {
         launchHandled = true;
@@ -77,19 +94,19 @@ export default function StickyReachySetup({
       }
     };
     void refresh();
-    const timer = setInterval(() => {
-      if (launchHandled && !open) clearInterval(timer);
-      else void refresh();
-    }, 1500);
+    const timer = setInterval(refresh, 1500);
     return () => {
       closed = true;
       clearInterval(timer);
     };
-  }, [open, starting]);
+  }, [advanced, starting]);
 
   useEffect(() => {
     if (
       launchHandled ||
+      advanced ||
+      checking ||
+      starting ||
       !available ||
       disabled ||
       open ||
@@ -100,20 +117,34 @@ export default function StickyReachySetup({
     )
       return;
     let cancelled = false;
-    void readStickyStatus()
-      .then(current => {
-        if (cancelled || launchHandled || !canConnectSticky(current, true) || current.simulated)
+    const probe = async () => {
+      try {
+        const current = await readStickyStatus();
+        if (cancelled || launchHandled) return;
+        if (current.transport_error || current.simulated || current.transport !== 'sticks3') {
+          setMessage(current.transport_error || 'Check the Stick connection in Settings.');
           return;
-        launchHandled = true;
-        return connectExternal();
-      })
-      .catch(() => {
-        /* Keep manual connection available on a failed probe. */
-      });
+        }
+        if (canConnectSticky(current, true)) {
+          launchHandled = true;
+          if (!(await connectExternal())) setMessage('Could not open controls. Check the dock and reconnect.');
+          return;
+        }
+      } catch {
+        if (cancelled) return;
+      }
+      if (!cancelled && !launchHandled) timer = setTimeout(probe, 1500);
+    };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    void probe();
     return () => {
+      clearTimeout(timer);
       cancelled = true;
     };
   }, [
+    advanced,
+    checking,
+    starting,
     available,
     disabled,
     open,
@@ -150,7 +181,7 @@ export default function StickyReachySetup({
       setMessage(
         error instanceof Error && error.message.startsWith('The service')
           ? error.message
-          : 'Sticky Reachy service is unavailable. Start the Windows Sticky Reachy service and check the setup below.'
+          : 'Sticky Reachy service is unavailable. Check dock power and Wi-Fi, then reconnect.'
       );
       return false;
     } finally {
@@ -163,6 +194,7 @@ export default function StickyReachySetup({
 
   async function startService() {
     if (startup.current) return;
+    launchHandled = true;
     const attempt = new AbortController();
     startup.current = attempt;
     setStarting(true);
@@ -170,7 +202,12 @@ export default function StickyReachySetup({
     setMessage('');
     try {
       await invoke('start_sticky_service');
+      const deadline = Date.now() + 10 * 60 * 1000;
       while (!attempt.signal.aborted) {
+        if (Date.now() >= deadline) {
+          setMessage('Setup is taking longer than expected. Check internet access, dock power and Wi-Fi, then retry.');
+          return;
+        }
         const running = await invoke<Service>('sticky_service_status');
         if (attempt.signal.aborted) return;
         setService(running);
@@ -210,6 +247,7 @@ export default function StickyReachySetup({
     }
   }
   async function stopService() {
+    launchHandled = true;
     setStatus(null);
     setDaemonReady(false);
     setMessage('');
@@ -223,11 +261,17 @@ export default function StickyReachySetup({
 
   async function connect() {
     if (await check()) {
+      launchHandled = true;
       setOpen(false);
-      await connectExternal();
+      if (!(await connectExternal())) setMessage('Could not open controls. Check the dock and reconnect.');
     }
   }
 
+  if (advanced) return null;
+
+  const waiting = starting || disabled || service?.stopping ||
+    (!launchHandled && service?.running && !slow && !message && !service.error);
+  const issue = message || service?.error;
   return (
     <>
       {pairing && (
@@ -244,35 +288,39 @@ export default function StickyReachySetup({
           connect={() => void startService()}
         />
       )}
-      {service?.running && !available && !open && !pairing && !disabled && (
-        <Typography variant="caption">Connecting to your StickS3…</Typography>
-      )}
-      {service?.error && !open && !pairing && !disabled && (
-        <Typography variant="caption" color="warning.main">
-          Connection failed. Open setup to retry.
+      <Box sx={{ display: 'grid', gap: 1.5, maxWidth: 330, textAlign: 'center', mt: 2 }}>
+        {issue && !open && !pairing && <Alert severity="warning">{issue}</Alert>}
+        <Typography role="status" color="text.secondary" variant="body2">
+          {service?.stopping ? 'Stopping…' : waiting ? service?.phase || 'Connecting to Reachy…'
+            : !service ? 'Checking your setup…' : service.configured
+              ? 'Power on Reachy and connect the Stick to the powered dock.'
+              : 'Connect your StickS3 to this PC to get started.'}
         </Typography>
-      )}
-      <Button
-        variant="outlined"
-        disabled={disabled}
-        onClick={() => {
-          launchHandled = true;
-          setOpen(true);
-        }}
-      >
-        Sticky Reachy setup
-      </Button>
+        {waiting && <LinearProgress />}
+        {service?.supported && !waiting && (
+          <Button variant="contained" onClick={() => {
+            if (!service.configured) setPairing(true);
+            else if (service.running) void connect();
+            else void startService();
+          }} disabled={checking}>
+            {service.configured ? 'Reconnect' : 'Set up StickS3'}
+          </Button>
+        )}
+        <Button disabled={disabled || starting} onClick={() => setOpen(true)}>
+          Stick settings
+        </Button>
+      </Box>
       <Dialog
         open={open && !pairing}
         onClose={() => !checking && !starting && setOpen(false)}
         maxWidth="sm"
         fullWidth
       >
-        <DialogTitle>Sticky Reachy setup</DialogTitle>
+        <DialogTitle>Stick settings</DialogTitle>
         <DialogContent>
           <Box sx={{ display: 'grid', gap: 1.5 }}>
             <Typography variant="body2">
-              Use Reachy Mini Control with a wired Lite connected to StickS3 over Wi-Fi.
+              Connect a wired Reachy Mini Lite over Wi-Fi.
             </Typography>
             <Box component="ol" sx={{ pl: 3, my: 0 }}>
               <li>
@@ -280,8 +328,7 @@ export default function StickyReachySetup({
               </li>
               <li>Connect StickS3 and this PC to the same Wi-Fi network.</li>
               <li>
-                After setup, the app opens controls automatically. Choose Take control when you want
-                to operate the robot.
+                After setup, the controls open automatically. Click Enable motors when Reachy has room to move.
               </li>
             </Box>
             {service?.supported && !service.running && !starting && (
