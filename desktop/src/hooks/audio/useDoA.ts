@@ -92,7 +92,7 @@ export function getDoADirection(angleRad: number | null): string {
   if (angleRad === null) return 'unknown';
 
   // Normalize to 0-π range.
-  const normalized = Math.abs(angleRad % Math.PI);
+  const normalized = Math.min(Math.abs(angleRad), Math.PI);
 
   if (normalized < Math.PI / 6) return 'left';
   if (normalized < Math.PI / 3) return 'front-left';
