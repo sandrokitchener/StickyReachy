@@ -30,6 +30,22 @@ The StickS3 plugs into the dock next to Reachy. Your PC sends motion commands ov
 
 Sticky Reachy is an independent community project built on [Pollen Robotics’ Reachy Mini](https://github.com/pollen-robotics/reachy_mini) and [M5Stack’s StickS3](https://docs.m5stack.com/en/core/StickS3). [Meet the teams behind the hardware, software and animations](#credits).
 
+## Or just tell your AI agent
+
+Copy this into an agent that can use your Windows PC.
+
+```text
+Set up Sticky Reachy Standalone for my Reachy Mini Lite and StickS3.
+Follow https://github.com/sandrokitchener/StickyReachy and check for an
+existing installation and pairing first. Keep any working pairing intact.
+If I need the Windows MSI, download it from the project's GitHub Releases
+and verify its SHA-256 before installing.
+
+Open the app and walk me through any USB and powered dock steps.
+Ask before flashing a Stick and let me enter my Wi-Fi password in the app.
+Verify that Reachy connects and the controls open. Leave the motors off.
+```
+
 ## Meet the StickS3
 
 <p align="center">
