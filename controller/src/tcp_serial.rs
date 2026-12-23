@@ -9,8 +9,8 @@ use std::{
 
 const READ_SCHEME: &str = "tcp://";
 const MOTION_SCHEME: &str = "sticky-motion://";
-const MOTION_HELLO: &[u8] = b"STICKY-DXL/3\n";
 pub(crate) const APP_ENABLE: &[u8] = b"STICKY-ARM";
+const MOTION_HELLO: &[u8] = b"STICKY-DXL/3\n";
 const MAX_COMMAND: usize = 59; // Sync Write of all nine goal positions.
 const GOAL_SKIPPED: u8 = 0x16;
 const MAX_CHALLENGE_DELAY: Duration = Duration::from_millis(25);
@@ -34,13 +34,17 @@ fn motion_target_allowed(address: SocketAddr, lan_target: Option<&str>) -> bool 
         && lan_target.and_then(|target| target.parse::<SocketAddr>().ok()) == Some(address)
 }
 
-fn valid_crc(frame: &[u8]) -> bool {
+fn packet_crc(frame: &[u8]) -> [u8; 2] {
     let mut crc = 0u16;
     for &b in &frame[..frame.len()-2] {
         crc ^= u16::from(b) << 8;
         for _ in 0..8 { crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x8005 } else { crc << 1 }; }
     }
-    crc.to_le_bytes() == frame[frame.len()-2..]
+    crc.to_le_bytes()
+}
+
+fn valid_crc(frame: &[u8]) -> bool {
+    packet_crc(frame) == frame[frame.len()-2..]
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -107,7 +111,107 @@ fn stale_read_eligible(frame: &[u8]) -> bool {
     }
 }
 
+// Local loop mode. Each acknowledged goal carries the most recent complete
+// nine-motor USB sample. Bound both outstanding goals and feedback age.
+const LOCAL_HELLO: &[u8] = b"STICKY-DXL/L\n";
+const POSITIONS: usize = 9 * 15;
+const RECEIPT: usize = 9 + POSITIONS + 32;
+const MAX_PENDING: usize = 32;
+const MAX_SAMPLE_MS: i32 = 125; // leave 25 ms for challenge mapping uncertainty
+
+pub(crate) type PassiveSlots = std::sync::Arc<std::sync::Mutex<[bool; 2]>>;
+
+struct LocalLoop {
+    passive: PassiveSlots,
+    pending: std::collections::VecDeque<u32>,
+    sample: [u8; POSITIONS],
+    sampled: Option<u32>,
+    offset: usize,
+}
+
+impl LocalLoop {
+    fn new() -> Self {
+        Self { passive: Default::default(), pending: Default::default(), sample: [0; POSITIONS], sampled: None, offset: POSITIONS }
+    }
+
+    fn accept(&mut self, packet: &[u8; RECEIPT], nonce: &[u8; 16], key: &hmac::Key) -> io::Result<()> {
+        let bad = || io::Error::new(io::ErrorKind::InvalidData, "invalid Stick feedback");
+        let mut data = [0u8; 19 + RECEIPT - 32];
+        data[..3].copy_from_slice(b"FB3");
+        data[3..19].copy_from_slice(nonce);
+        data[19..].copy_from_slice(&packet[..RECEIPT-32]);
+        hmac::verify(key, &data, &packet[RECEIPT-32..]).map_err(|_| bad())?;
+        let sequence = u32::from_le_bytes(packet[1..5].try_into().unwrap());
+        let sampled = u32::from_le_bytes(packet[5..9].try_into().unwrap());
+        if self.pending.front() != Some(&sequence)
+            || !matches!(packet[0], 0x06 | GOAL_SKIPPED)
+            || self.sampled.is_some_and(|old| sampled.wrapping_sub(old) > i32::MAX as u32)
+        {
+            return Err(bad());
+        }
+        let train = &packet[9..9+POSITIONS];
+        for (i, row) in train.chunks_exact(15).enumerate() {
+            // Only a locally isolated antenna can report signed seam ticks.
+            // Preserve the actual bytes. Outgoing targets still use valid_goal.
+            let tick = i32::from_le_bytes(row[9..13].try_into().unwrap());
+            let passive = i >= 7 && self.passive.lock().map_err(|_| bad())?[i-7];
+            if row[..8] != [255,255,253,0,10+i as u8,8,0,85]
+                || row[8] & 0x7f != 0 || !valid_crc(row)
+                || !((0..=4095).contains(&tick) || (passive && matches!(tick, -1 | 4096)))
+            {
+                return Err(bad());
+            }
+        }
+        self.pending.pop_front();
+        self.sampled = Some(sampled);
+        self.sample.copy_from_slice(train);
+        Ok(())
+    }
+
+    fn drain(&mut self, stream: &mut TcpStream, nonce: &[u8; 16], key: &hmac::Key,
+             wait: Option<Instant>) -> io::Result<()> {
+        let mut packet = [0; RECEIPT];
+        while !self.pending.is_empty() {
+            if let Some(deadline) = wait {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "Stick feedback deadline"));
+                }
+                stream.set_read_timeout(Some(remaining))?;
+            } else {
+                // Leave fragmented replies on the socket for the next tick.
+                stream.set_nonblocking(true)?;
+                let peek = stream.peek(&mut packet);
+                stream.set_nonblocking(false)?;
+                match peek {
+                    Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "relay closed")),
+                    Ok(RECEIPT) => (),
+                    Ok(_) => break,
+                    Err(e) if e.kind()==io::ErrorKind::WouldBlock => break,
+                    Err(e) => return Err(e),
+                }
+            }
+            stream.read_exact(&mut packet)?;
+            self.accept(&packet, nonce, key)?;
+        }
+        Ok(())
+    }
+
+    fn fresh(&self, now: u32) -> io::Result<()> {
+        if self.sampled.is_some_and(|t| (-25..MAX_SAMPLE_MS).contains(&(now.wrapping_sub(t) as i32))) {
+            Ok(())
+        } else {
+            Err(io::Error::new(io::ErrorKind::TimedOut, "Stick position feedback timed out"))
+        }
+    }
+}
+
+const HOLD_HELLO: &[u8] = b"STICKY-DXL/4\n";
+const RESUME_HELLO: &[u8] = b"STICKY-DXL/R\n";
+
 struct MotionSession {
+    owner: Option<[u8; 16]>,
+    local: Option<LocalLoop>,
     key: hmac::Key,
     nonce: [u8; 16],
     challenge_tick: u32,
@@ -117,9 +221,12 @@ struct MotionSession {
 }
 
 impl MotionSession {
-    fn authenticate(stream: &mut TcpStream, token: &str) -> io::Result<Option<Self>> {
+    fn authenticate(stream: &mut TcpStream, key: hmac::Key, local: bool,
+                    hold: bool, owner: Option<[u8;16]>) -> io::Result<Option<Self>> {
         let start = Instant::now();
-        stream.write_all(MOTION_HELLO)?;
+        let hello = if owner.is_some() { RESUME_HELLO } else if hold { HOLD_HELLO }
+                    else if local { LOCAL_HELLO } else { MOTION_HELLO };
+        stream.write_all(hello)?;
         let mut challenge = [0u8; 20];
         stream.read_exact(&mut challenge)?;
         let received = Instant::now();
@@ -127,19 +234,55 @@ impl MotionSession {
             return Ok(None); // No proof or command sent. A new probe is safe.
         }
 
-        let key = hmac::Key::new(hmac::HMAC_SHA256, token.as_bytes());
         let mut authentication = hmac::Context::with_key(&key);
-        authentication.update(MOTION_HELLO);
+        authentication.update(hello);
         authentication.update(&challenge);
+        if let Some(id) = owner { authentication.update(&id); }
         stream.write_all(authentication.sign().as_ref())?;
         Ok(Some(Self {
             key,
             nonce: challenge[..16].try_into().unwrap(),
+            owner: owner.or_else(|| hold.then(|| challenge[..16].try_into().unwrap())),
             challenge_tick: u32::from_le_bytes(challenge[16..].try_into().unwrap()),
             challenge_received: received,
             sequence: 0,
             torque: TorqueState::Initial,
+            local: local.then(LocalLoop::new),
         }))
+    }
+
+    // A refresh is read-only. Even if the gap started during a write,
+    // discard that target and resume with the next live controller update.
+    fn refresh(&mut self, stream: &mut TcpStream, poll: bool) -> io::Result<()> {
+        let mut message = [0u8; 10+23+32];
+        message[0] = 23;
+        message[10..31].copy_from_slice(&[255,255,253,0,254,16,0,130,132,0,4,0,
+                                          10,11,12,13,14,15,16,17,18]);
+        let crc = packet_crc(&message[10..33]);
+        message[31..33].copy_from_slice(&crc);
+        let local = self.local.as_mut().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() { return Err(io::ErrorKind::TimedOut.into()); }
+            self.sequence = self.sequence.checked_add(1).ok_or(io::ErrorKind::ConnectionAborted)?;
+            let tick = self.challenge_tick.wrapping_add(self.challenge_received.elapsed().as_millis() as u32);
+            message[2..6].copy_from_slice(&self.sequence.to_le_bytes());
+            message[6..10].copy_from_slice(&tick.to_le_bytes());
+            let mut tag = hmac::Context::with_key(&self.key);
+            tag.update(&self.nonce);
+            tag.update(&message[..33]);
+            message[33..].copy_from_slice(tag.sign().as_ref());
+            stream.set_write_timeout(Some(remaining))?;
+            stream.write_all(&message)?;
+            local.pending.push_back(self.sequence);
+            local.drain(stream, &self.nonce, &self.key, Some(deadline))?;
+            let now = self.challenge_tick.wrapping_add(self.challenge_received.elapsed().as_millis() as u32);
+            if local.fresh(now).is_ok() {
+                if poll { local.offset = 0; }
+                return Ok(());
+            }
+        }
     }
 
     fn write_command(
@@ -148,7 +291,7 @@ impl MotionSession {
         frame: &[u8],
         timeout: Duration,
     ) -> io::Result<usize> {
-        // A single authenticated control frame precedes the measured preload.
+        // rustypot emits exactly one DYNAMIXEL packet per write_all call.
         let prepare = frame == APP_ENABLE;
         if !prepare && (!(10..=MAX_COMMAND).contains(&frame.len())
             || !frame.starts_with(&[0xff, 0xff, 0xfd, 0x00])
@@ -161,6 +304,37 @@ impl MotionSession {
             ));
         }
         let retryable = stale_read_eligible(frame);
+        let active = self.local.is_some() && self.torque == TorqueState::Active;
+        let goal = active && valid_goal(frame);
+        let enable = self.local.is_some() && torque_state(frame) == Some(TorqueState::Active);
+        if active {
+            let local = self.local.as_mut().unwrap();
+            if local.offset != POSITIONS {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "unconsumed position sample"));
+            }
+            let poll = retryable && frame.len()==23 && frame[7..12]==[0x82,132,0,4,0]
+                && frame[12..21]==[10,11,12,13,14,15,16,17,18];
+            if poll || goal {
+                local.drain(stream, &self.nonce, &self.key, None)?;
+                let now = self.challenge_tick.wrapping_add(self.challenge_received.elapsed().as_millis() as u32);
+                if self.owner.is_some() && (local.fresh(now).is_err() || local.pending.len() >= MAX_PENDING) {
+                    self.refresh(stream, poll)?;
+                    stream.set_read_timeout(Some(timeout))?;
+                    stream.set_write_timeout(Some(timeout))?;
+                    return Ok(frame.len());
+                }
+                local.fresh(now)?;
+                if poll {
+                    local.offset = 0;
+                    return Ok(frame.len());
+                }
+                if local.pending.len() >= MAX_PENDING {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "Stick goal window full"));
+                }
+            } else if torque_state(frame) != Some(TorqueState::Disabled) && !retryable {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid local loop request"));
+            }
+        }
         let torque_change = frame.get(7..12) == Some(&[0x83, 64, 0, 1, 0]);
         // Before the first acknowledged enable, firmware cannot actuate in this
         // session. Never relax acknowledgement timing again after that boundary.
@@ -200,6 +374,20 @@ impl MotionSession {
                 message[size..size + 32].copy_from_slice(tag.sign().as_ref());
                 stream.set_write_timeout(Some(remaining.min(timeout)))?;
                 stream.write_all(&message[..size + 32])?;
+                if let Some(local) = self.local.as_mut() {
+                    if goal || enable {
+                        local.pending.push_back(self.sequence);
+                        // The PC queues targets. Only the Stick determines
+                        // actual USB delivery, expiry and lease renewal.
+                        if goal { return Ok(frame.len()); }
+                    }
+                    // A disable is always sent before waiting for queued data.
+                    local.drain(stream, &self.nonce, &self.key, Some(deadline))?;
+                    if enable {
+                        self.torque = TorqueState::Active;
+                        return Ok(frame.len());
+                    }
+                }
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     return Err(io::Error::new(io::ErrorKind::TimedOut, "relay acknowledgement deadline"));
@@ -242,7 +430,21 @@ pub struct TcpSerial {
     reported_failure: AtomicBool,
 }
 impl TcpSerial {
+    pub(crate) fn passive_slots(&self) -> Option<PassiveSlots> {
+        self.motion.as_ref()?.local.as_ref().map(|local| local.passive.clone())
+    }
+
     pub fn connect(locator: &str, token: &str) -> io::Result<Self> {
+        let local = std::env::var("STICKS3_LOCAL_LOOP").as_deref() == Ok("3");
+        Self::dial_mode(locator, token, local, local && std::env::var("STICKS3_HOLD").as_deref()==Ok("1"))
+    }
+
+    #[cfg(test)]
+    fn connect_mode(locator: &str, token: &str, local: bool) -> io::Result<Self> {
+        Self::dial_mode(locator,token,local,false)
+    }
+
+    fn dial_mode(locator: &str, token: &str, local: bool, hold: bool) -> io::Result<Self> {
         let motion_mode = is_motion_relay(locator);
         let minimum_token = if motion_mode { 32 } else { 1 };
         if !(minimum_token..=128).contains(&token.len())
@@ -279,12 +481,12 @@ impl TcpSerial {
         };
         let mut stream = dial()?;
         let motion = if motion_mode {
-            if let Some(session) = MotionSession::authenticate(&mut stream, token)? {
+            if let Some(session) = MotionSession::authenticate(&mut stream, hmac::Key::new(hmac::HMAC_SHA256, token.as_bytes()), local, hold, None)? {
                 Some(session)
             } else {
                 drop(stream);
                 stream = dial()?;
-                Some(MotionSession::authenticate(&mut stream, token)?.ok_or_else(|| {
+                Some(MotionSession::authenticate(&mut stream, hmac::Key::new(hmac::HMAC_SHA256, token.as_bytes()), local, hold, None)?.ok_or_else(|| {
                     io::Error::new(io::ErrorKind::TimedOut, "relay clock probe was too slow")
                 })?)
             }
@@ -312,6 +514,31 @@ impl TcpSerial {
         })
     }
 
+    fn resume(&mut self, poll: bool) -> io::Result<()> {
+        let prior = self.motion.as_ref().unwrap();
+        let addr: SocketAddr = self.name.strip_prefix(MOTION_SCHEME).unwrap().parse().unwrap();
+        let _ = self.stream.shutdown(Shutdown::Both);
+        // Never replay an enable or a target. Only the old, still powered
+        // USB session can accept RESUME. A new boot or a stop denies it.
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+        stream.set_write_timeout(Some(Duration::from_secs(3)))?;
+        let mut session = MotionSession::authenticate(&mut stream, prior.key.clone(), true, true, prior.owner)?
+            .ok_or(io::ErrorKind::TimedOut)?;
+        let mut ack = [0;3];
+        stream.read_exact(&mut ack)?;
+        if &ack != b"OK\n" { return Err(io::ErrorKind::PermissionDenied.into()); }
+        session.local.as_mut().unwrap().passive = prior.local.as_ref().unwrap().passive.clone();
+        session.torque = TorqueState::Active;
+        session.refresh(&mut stream, poll)?;
+        stream.set_read_timeout(Some(self.timeout))?;
+        stream.set_write_timeout(Some(self.timeout))?;
+        self.stream = stream;
+        self.motion = Some(session);
+        Ok(())
+    }
+
     fn close_on_error<T>(&self, operation: &str, result: io::Result<T>) -> io::Result<T> {
         if let Err(error) = &result {
             if self.motion.is_some() && !self.reported_failure.swap(true, Ordering::Relaxed) {
@@ -324,6 +551,14 @@ impl TcpSerial {
 }
 impl Read for TcpSerial {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(local) = self.motion.as_mut().and_then(|m| m.local.as_mut()) {
+            if local.offset < POSITIONS {
+                let n = buf.len().min(POSITIONS-local.offset);
+                buf[..n].copy_from_slice(&local.sample[local.offset..local.offset+n]);
+                local.offset += n;
+                return Ok(n);
+            }
+        }
         let result = self.stream.read(buf).and_then(|n| {
             if n == 0 && !buf.is_empty() {
                 Err(io::Error::new(io::ErrorKind::UnexpectedEof, "relay closed"))
@@ -340,7 +575,26 @@ impl Write for TcpSerial {
             return Ok(0);
         }
         if let Some(motion) = &mut self.motion {
-            let result = motion.write_command(&mut self.stream, buf, self.timeout);
+            let mut result = motion.write_command(&mut self.stream, buf, self.timeout);
+            let poll = buf.len()==23 && buf[7..12]==[0x82,132,0,4,0] &&
+                buf[12..21]==[10,11,12,13,14,15,16,17,18] && valid_crc(buf);
+            if motion.owner.is_some() && motion.torque==TorqueState::Active && (poll || valid_goal(buf))
+                && result.as_ref().is_err_and(|e| matches!(e.kind(),
+                    io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionAborted |
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock |
+                    io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe)) {
+                loop {
+                    result = self.resume(poll).map(|_| buf.len());
+                    match &result {
+                        Err(err) if matches!(err.kind(), io::ErrorKind::TimedOut |
+                            io::ErrorKind::WouldBlock | io::ErrorKind::ConnectionRefused |
+                            io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable |
+                            io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted |
+                            io::ErrorKind::BrokenPipe) => std::thread::sleep(Duration::from_millis(250)),
+                        _ => break,
+                    }
+                }
+            }
             if result.is_err() {
                 let operation = format!(
                     "command (instruction {:#04x}, address {})",
@@ -459,6 +713,11 @@ impl SerialPort for TcpSerial {
         unsupported()
     }
     fn bytes_to_read(&self) -> serialport::Result<u32> {
+        if let Some(local) = self.motion.as_ref().and_then(|m| m.local.as_ref()) {
+            if local.offset < POSITIONS || !local.pending.is_empty() {
+                return Ok((POSITIONS-local.offset) as u32);
+            }
+        }
         self.stream.set_nonblocking(true)?;
         let mut b = [0u8; 4096];
         let result = match self.stream.peek(&mut b) {
@@ -762,6 +1021,180 @@ mod tests {
         }
         frame.extend(crc(&frame).to_le_bytes());
         frame
+    }
+
+    fn snapshot(seq: u32, tick: u32, token: &str) -> [u8; RECEIPT] {
+        let mut packet = [0; RECEIPT];
+        packet[0] = 6;
+        packet[1..5].copy_from_slice(&seq.to_le_bytes());
+        packet[5..9].copy_from_slice(&tick.to_le_bytes());
+        for (i, row) in packet[9..9+POSITIONS].chunks_exact_mut(15).enumerate() {
+            row[..13].copy_from_slice(&[255,255,253,0,10+i as u8,8,0,85,0,i as u8,8,0,0]);
+            let sum = crc(&row[..13]);
+            row[13..].copy_from_slice(&sum.to_le_bytes());
+        }
+        let key = hmac::Key::new(hmac::HMAC_SHA256, token.as_bytes());
+        let mut tag = hmac::Context::with_key(&key);
+        tag.update(b"FB3");
+        tag.update(&[0xa3;16]);
+        tag.update(&packet[..RECEIPT-32]);
+        packet[RECEIPT-32..].copy_from_slice(tag.sign().as_ref());
+        packet
+    }
+
+    #[test]
+    fn signed_feedback_requires_matching_passive_antenna() {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, b"test");
+        for (i, raw, ok) in [(7,4096i32,true),(7,-1,true),(7,4097,false),(7,-2,false),
+                             (8,4096,false),(0,-1,false),(6,4096,false)] {
+            let mut local = LocalLoop::new();
+            local.pending.push_back(8);
+            let mut packet = snapshot(8, 42, "test");
+            let row = &mut packet[9+15*i..24+15*i];
+            row[9..13].copy_from_slice(&raw.to_le_bytes());
+            let sum = crc(&row[..13]);
+            row[13..].copy_from_slice(&sum.to_le_bytes());
+            let mut tag = hmac::Context::with_key(&key);
+            tag.update(b"FB3");
+            tag.update(&[0xa3;16]);
+            tag.update(&packet[..RECEIPT-32]);
+            packet[RECEIPT-32..].copy_from_slice(tag.sign().as_ref());
+            assert!(local.accept(&packet, &[0xa3;16], &key).is_err());
+            *local.passive.lock().unwrap() = [true,false];
+            assert_eq!(local.accept(&packet, &[0xa3;16], &key).is_ok(), ok);
+            if ok { assert_eq!(local.sample[..], packet[9..9+POSITIONS]); }
+        }
+    }
+
+    #[test]
+    fn local_feedback_is_session_bound_ordered_and_expires() {
+        let key = hmac::Key::new(hmac::HMAC_SHA256, b"test");
+        let mut local = LocalLoop::new();
+        local.pending.push_back(8);
+        let good = snapshot(8, u32::MAX-20, "test");
+        let nonce = [0xa3;16];
+        assert!(local.accept(&good, &[42;16], &key).is_err());
+        assert!(local.accept(&snapshot(9, 42, "test"), &nonce, &key).is_err());
+        assert!(local.fresh(0).is_err());
+        local.accept(&good, &nonce, &key).unwrap();
+        assert!(local.fresh(80).is_ok());
+        assert!(local.fresh(104).is_err());
+        assert!(local.accept(&good, &nonce, &key).is_err());
+    }
+
+    #[test]
+    fn holds_on_stale_feedback_then_rejoins_without_replaying_goals() {
+        const TOKEN: &str = "fixture-motion-token-at-least-32-chars";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ids = [10,11,12,13,14,15,16,17,18];
+        let peer = thread::spawn(move || {
+            for resume in [false,true] {
+                let (mut s, _) = listener.accept().unwrap();
+                s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                let mut hello = [0; LOCAL_HELLO.len()];
+                s.read_exact(&mut hello).unwrap();
+                assert_eq!(&hello, if resume { RESUME_HELLO } else { HOLD_HELLO });
+                let mut challenge = [0xa3;20];
+                challenge[16..].copy_from_slice(&1234u32.to_le_bytes());
+                s.write_all(&challenge).unwrap();
+                let mut proof = [0;32];
+                s.read_exact(&mut proof).unwrap();
+                let mut data = [hello.as_slice(), &challenge].concat();
+                if resume { data.extend([0xa3;16]); }
+                let key = hmac::Key::new(hmac::HMAC_SHA256, TOKEN.as_bytes());
+                hmac::verify(&key,&data,&proof).unwrap();
+                s.write_all(b"OK\n").unwrap();
+                if !resume {
+                    let mut prepare = [0;52];
+                    s.read_exact(&mut prepare).unwrap();
+                    assert_eq!(&prepare[10..20], APP_ENABLE);
+                    s.write_all(&[6]).unwrap();
+                    let mut enable = [0;74];
+                    s.read_exact(&mut enable).unwrap();
+                    assert_eq!(enable[10..42],torque(true));
+                    s.write_all(&snapshot(2,1234,TOKEN)).unwrap();
+                }
+                let mut query = [0;65];
+                s.read_exact(&mut query).unwrap();
+                assert_eq!(query[10+7],0x82);
+                assert!(valid_crc(&query[10..33]));
+                let seq = if resume {1} else {3};
+                let tick = u32::from_le_bytes(query[6..10].try_into().unwrap());
+                s.write_all(&snapshot(seq,tick,TOKEN)).unwrap();
+                if resume {
+                    let mut next = [0;101];
+                    s.read_exact(&mut next).unwrap();
+                    assert_eq!(next[10..69],goal(&ids,2050));
+                }
+            }
+        });
+        let mut port = TcpSerial::dial_mode(&format!("sticky-motion://{addr}"), TOKEN, true,true).unwrap();
+        port.write_all(APP_ENABLE).unwrap();
+        port.write_all(&torque(true)).unwrap();
+        thread::sleep(Duration::from_millis(180));
+        port.write_all(&goal(&ids,2048)).unwrap();
+        thread::sleep(Duration::from_millis(40));
+        // The peer has closed its half. No local shutdown or explicit reconnect.
+        thread::sleep(Duration::from_millis(135));
+        port.write_all(&goal(&ids,2049)).unwrap();
+        port.write_all(&goal(&ids,2050)).unwrap();
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn local_positions_use_real_packets_while_goal_replies_are_delayed() {
+        const TOKEN: &str = "fixture-motion-token-at-least-32-chars";
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ids = [10,11,12,13,14,15,16,17,18];
+        let peer = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            s.set_nodelay(true).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut hello = [0; LOCAL_HELLO.len()];
+            s.read_exact(&mut hello).unwrap();
+            assert_eq!(&hello, LOCAL_HELLO);
+            let mut challenge = [0xa3;20];
+            challenge[16..].copy_from_slice(&1234u32.to_le_bytes());
+            s.write_all(&challenge).unwrap();
+            let mut proof = [0;32];
+            s.read_exact(&mut proof).unwrap();
+            hmac::verify(&hmac::Key::new(hmac::HMAC_SHA256, TOKEN.as_bytes()),
+                         &[hello.as_slice(), &challenge].concat(), &proof).unwrap();
+            s.write_all(b"OK\n").unwrap();
+            let mut replies = Vec::new();
+            // Withhold every active ACK until disable has arrived. No poll
+            // may go onto the network or wait behind these replies.
+            for seq in 1..=6u32 {
+                let command = match seq {
+                    1 => torque(true),
+                    6 => torque(false),
+                    _ => goal(&ids,2048),
+                };
+                let mut packet = vec![0;command.len()+42];
+                s.read_exact(&mut packet).unwrap();
+                assert_eq!(&packet[10..10+command.len()], command);
+                assert_eq!(&packet[2..6], &seq.to_le_bytes());
+                let response = snapshot(seq,1234,TOKEN);
+                match seq {
+                    1 => s.write_all(&response).unwrap(),
+                    6 => { replies.push(6); s.write_all(&replies).unwrap(); }
+                    _ => replies.extend(response),
+                }
+            }
+        });
+        let mut port = TcpSerial::connect_mode(&format!("sticky-motion://{addr}"), TOKEN, true).unwrap();
+        let d = rustypot::DynamixelProtocolHandler::v2();
+        port.write_all(&torque(true)).unwrap();
+        for _ in 0..4 {
+            port.write_all(&goal(&ids,2048)).unwrap();
+            let rows = d.sync_read(&mut port,&ids,132,4).unwrap();
+            assert_eq!(rows.len(),9);
+            assert_eq!(rows[8],[8,8,0,0]);
+        }
+        port.write_all(&torque(false)).unwrap();
+        peer.join().unwrap();
     }
 
     // Each step must consume exactly one sequence number and the next packet

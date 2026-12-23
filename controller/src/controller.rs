@@ -10,11 +10,27 @@ pub struct ReachyMiniMotorController {
     all_ids: [u8; 9],
     motion_relay: bool,
     motion_torque_enabled: bool,
+    passive: [bool; 2],
+    feedback_slots: Option<crate::tcp_serial::PassiveSlots>,
 }
 
 const ANTENNAS_IDS: [u8; 2] = [17, 18]; // Right and Left antennas
 const STEWART_PLATFORM_IDS: [u8; 6] = [11, 12, 13, 14, 15, 16];
 const BODY_ROTATION_ID: u8 = 10;
+
+// Keep measured feedback unchanged. Only the command slots are neutral.
+// Firmware must independently observe the boundary and omit those IDs.
+fn passive_preload(position: &mut [Vec<u8>]) -> [bool; 2] {
+    let mut mask = [false; 2];
+    for (slot, disabled) in position[7..9].iter_mut().zip(&mut mask) {
+        let raw = i32::from_le_bytes(slot.as_slice().try_into().unwrap());
+        if matches!(raw, -1 | 0 | 4095 | 4096) {
+            *disabled = true;
+            slot.copy_from_slice(&2048i32.to_le_bytes());
+        }
+    }
+    mask
+}
 
 // Match the Stick's one-tick feedback tolerance. Three observations within
 // one tick distinguish encoder jitter from successive one-tick movement.
@@ -48,10 +64,13 @@ impl ReachyMiniMotorController {
     pub fn new(serialport: &str) -> Result<Self, Box<dyn std::error::Error>> {
         let dph_v2 = rustypot::DynamixelProtocolHandler::v2();
 
+        let mut feedback_slots = None;
         let serial_port: Box<dyn serialport::SerialPort> = if is_relay(serialport) {
             let token = std::env::var("STICKS3_SERIAL_TOKEN")
                 .map_err(|_| "STICKS3_SERIAL_TOKEN is required")?;
-            Box::new(TcpSerial::connect(serialport, &token)?)
+            let port = TcpSerial::connect(serialport, &token)?;
+            feedback_slots = port.passive_slots();
+            Box::new(port)
         } else {
             serialport::new(serialport, 1_000_000)
                 .timeout(Duration::from_millis(10)).open()?
@@ -75,6 +94,8 @@ impl ReachyMiniMotorController {
             all_ids,
             motion_relay: is_motion_relay(serialport),
             motion_torque_enabled: false,
+            passive: [false; 2],
+            feedback_slots,
         })
     }
 
@@ -234,6 +255,10 @@ impl ReachyMiniMotorController {
         if self.motion_relay && !self.motion_torque_enabled {
             return Ok(());
         }
+        let mut positions = positions;
+        for (slot, disabled) in positions[7..].iter_mut().zip(self.passive) {
+            if disabled { *slot = 0.0; }
+        }
         xl330::sync_write_goal_position(
             &self.dph_v2,
             self.serial_port.as_mut(),
@@ -250,6 +275,10 @@ impl ReachyMiniMotorController {
     ) -> Result<(), Box<dyn std::error::Error>> {
         if self.motion_relay && !self.motion_torque_enabled {
             return Ok(());
+        }
+        let mut positions = positions;
+        for (slot, disabled) in positions[0..].iter_mut().zip(self.passive) {
+            if disabled { *slot = 0.0; }
         }
         xl330::sync_write_goal_position(
             &self.dph_v2,
@@ -325,11 +354,16 @@ impl ReachyMiniMotorController {
         let bus = self.serial_port.as_mut();
         if stopped() { return Err("controller stopped before motor preparation".into()); }
         bus.write_all(crate::tcp_serial::APP_ENABLE)?;
-        let position = stable_preload_positions(|| {
+        let mut position = stable_preload_positions(|| {
             if stopped() { return Err("controller stopped before preload".into()); }
             Ok(self.dph_v2.sync_read(bus, &self.all_ids, 132, 4)?)
         })?;
         if stopped() { return Err("controller stopped before preload".into()); }
+        if std::env::var("STICKS3_ANTENNA_ISOLATION").as_deref() == Ok("1") {
+            self.passive = passive_preload(&mut position);
+            let slots = self.feedback_slots.as_ref().ok_or("missing local feedback channel")?;
+            *slots.lock().map_err(|_| "passive slots unavailable")? = self.passive;
+        }
         self.dph_v2.sync_write(bus, &self.all_ids, 116, &position)?;
         if stopped() { return Err("controller stopped before torque enable".into()); }
         self.set_torque(true)?;
@@ -534,6 +568,18 @@ impl ReachyMiniMotorController {
 #[cfg(test)]
 mod preload_stability_tests {
     use super::stable_preload_positions;
+
+    #[test]
+    fn passive_slots_are_antenna_only() {
+        for tick in [-1i32, 0, 4095, 4096] {
+            let mut raw = vec![tick.to_le_bytes().to_vec(); 9];
+            raw[8] = 4078i32.to_le_bytes().to_vec();
+            assert_eq!(super::passive_preload(&mut raw), [true, false]);
+            assert_eq!(raw[0], tick.to_le_bytes());
+            assert_eq!(raw[7], 2048i32.to_le_bytes());
+            assert_eq!(raw[8], 4078i32.to_le_bytes());
+        }
+    }
 
     fn sample(value: i32) -> Vec<Vec<u8>> {
         vec![value.to_le_bytes().to_vec(); 9]

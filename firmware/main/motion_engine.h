@@ -1,5 +1,8 @@
 #pragma once
 #include "relay_motion_policy.h"
+#if STICK_LOCAL_LOOP
+#include "motion_playout.h"
+#endif
 
 // Execute under one bus lock. No network reads, sends or waits in this layer.
 // The adapter owns the physical bus, monotonic clock, and local key sampling.
@@ -7,6 +10,9 @@ typedef int (*motion_bus_fn)(void *, const uint8_t *, size_t, uint8_t *, size_t)
 typedef uint32_t (*motion_clock_fn)(void *);
 typedef struct {
     motion_policy_t policy;
+#if STICK_LOCAL_LOOP
+    playout_t *playout;
+#endif
     enable_check_t enable;
     motion_bus_fn bus;
     motion_clock_fn clock;
@@ -14,6 +20,9 @@ typedef struct {
     bool online, enabled_attempted, off_verified, pwm_changed, watchdog_changed;
     uint16_t saved_pwm[RELAY_IDS], cap[RELAY_IDS];
     unsigned monitor;
+    uint8_t monitor_address, monitor_id;
+    int32_t monitor_value;
+    bool fault_latched;
     uint32_t monitored_ms;
 #if STICK_LAN_MOTION
     uint32_t retry_issued, forward_issued;
@@ -23,6 +32,15 @@ typedef struct {
 } motion_engine_t;
 
 static uint32_t engine_now(motion_engine_t *e) { return e->clock(e->ctx); }
+
+static bool engine_mismatch(motion_engine_t *e, unsigned i, int32_t value)
+{
+    e->monitor_id=10+i;
+    e->monitor_value=value;
+    return false;
+}
+
+static int32_t engine_i32(const uint8_t *p);
 
 static void engine_crc(uint8_t *p, size_t n)
 {
@@ -37,6 +55,9 @@ static void engine_crc(uint8_t *p, size_t n)
 typedef uint8_t engine_rows_t[RELAY_IDS][RELAY_READ_WIDTH];
 static bool engine_block(motion_engine_t *e, uint8_t address, uint8_t width, engine_rows_t rows)
 {
+    e->monitor_address=address;
+    e->monitor_id=0;
+    e->monitor_value=0;
     uint8_t packet[] = {255,255,253,0,254,0,0,130,address,0,width,0,10,11,12,13,14,15,16,17,18,0,0};
     engine_crc(packet, sizeof(packet));
     relay_read_t req;
@@ -58,7 +79,21 @@ static bool engine_block(motion_engine_t *e, uint8_t address, uint8_t width, eng
         }
         at += len;
     }
-    return at == (size_t)count;
+    if (at != (size_t)count) return false;
+#if STICK_LOCAL_LOOP
+    playout_t *q=e->playout;
+    if (q && q->local && address==132 && width==4 &&
+        (e->policy.phase==MOTION_ACTIVE || e->policy.phase==MOTION_ENABLING)) {
+        if (at!=sizeof(q->feedback)) return false;
+        for (unsigned i=0;i<RELAY_IDS;++i)
+            if (!motion_observed(&e->policy,i,engine_i32(rows[i]))) return engine_mismatch(e,i,engine_i32(rows[i]));
+        memcpy(q->feedback,train,at);
+        q->sampled_ms=engine_now(e);
+        q->sampled=true;
+        ++q->samples;
+    }
+#endif
+    return true;
 }
 
 static uint16_t engine_u16(const uint8_t *p)
@@ -87,7 +122,7 @@ static bool engine_expect(motion_engine_t *e, uint8_t address, uint8_t width, in
 {
     int32_t v[9];
     if (!engine_read(e, address, width, v)) return false;
-    for (unsigned i = 0; i < 9; ++i) if (v[i] != expected) return false;
+    for (unsigned i = 0; i < 9; ++i) if (v[i] != expected) return engine_mismatch(e,i,v[i]);
     return true;
 }
 
@@ -95,7 +130,7 @@ static bool engine_pwm(motion_engine_t *e, const uint16_t expected[9])
 {
     int32_t v[9];
     if (!engine_read(e, 100, 2, v)) return false;
-    for (unsigned i = 0; i < 9; ++i) if (v[i] != expected[i]) return false;
+    for (unsigned i = 0; i < 9; ++i) if (v[i] != expected[i]) return engine_mismatch(e,i,v[i]);
     return true;
 }
 
@@ -123,10 +158,14 @@ static bool engine_telemetry(motion_engine_t *e, uint8_t address)
     if (!engine_read(e, address, address == 70 ? 1 : 3, v)) return false;
     for (unsigned i = 0; i < 9; ++i) {
         if (address == 70) {
-            if (v[i] != 0 && v[i] != 1) return false;
+            if (v[i] != 0 && v[i] != 1) return engine_mismatch(e,i,v[i]);
         } else {
             int voltage = v[i] & 65535, temp = v[i] >> 16;
-            if (voltage < 68 || voltage > 76 || temp <= 0 || temp > 45) return false;
+            if (voltage < 68 || voltage > 76) return engine_mismatch(e,i,voltage);
+            if (temp <= 0 || temp > 45) {
+                e->monitor_address=146;
+                return engine_mismatch(e,i,temp);
+            }
         }
     }
     return true;
@@ -168,8 +207,14 @@ static bool engine_feedback(motion_engine_t *e, motion_feedback_t *f)
 // A fault before the first requested write must not cause any write.
 // Once enable was attempted, never infer torque state from an ACK. If off
 // cannot be proved, hold STOPPING and suppress all further bus traffic.
-static bool engine_stop(motion_engine_t *e)
+static bool engine_finish(motion_engine_t *e, bool requested)
 {
+#if STICK_LOCAL_LOOP
+    if (e->playout) {
+        e->playout->count = 0;
+        e->playout->sampled = e->playout->have_origin = false;
+    }
+#endif
     if (!e->online) return false;
     if (e->enable.check && !e->enable.failed) {
         e->enable.age_ms = engine_now(e) - e->enable.issued_ms;
@@ -181,10 +226,27 @@ static bool engine_stop(motion_engine_t *e)
         e->policy.phase = MOTION_IDLE;
         return true;
     }
-    if (e->enabled_attempted && !engine_local_write(e, 64, 0, NULL)) return false;
+#if STICK_LOCAL_LOOP
+    // Automatic failures revoke writes. Never synthesize a torque command,
+    // feed the watchdog, restore registers or claim an unverified stop.
+    if (e->enabled_attempted && !requested) {
+        e->fault_latched=true;
+        e->off_verified=false;
+        return false;
+    }
+#else
+    (void)requested;
+#endif
+    if (e->enabled_attempted) {
+        // Preserve the physical stop path if the bus drops the stop write
+        // or readback. Never claim torque is off on a failed transfer.
+        e->fault_latched=true;
+        if (!engine_local_write(e, 64, 0, NULL)) return false;
+    }
     if (!engine_expect(e, 64, 1, 0)) return false;
     e->off_verified = true;
     e->enabled_attempted = false;
+    e->fault_latched = false;
     if (!engine_expect(e, 10, 2, 0x0300) || !engine_telemetry(e, 70) ||
         !engine_telemetry(e, 144)) return false;
     if (e->watchdog_changed) {
@@ -203,12 +265,29 @@ static bool engine_stop(motion_engine_t *e)
     return motion_confirm_off(&e->policy, &off);
 }
 
+static bool engine_stop(motion_engine_t *e)
+{
+    return engine_finish(e,false);
+}
+
+// The physical stop remains available after a fault, even with no TCP
+// worker. The USB adapter still enforces the original device generation.
+static bool engine_emergency_stop(motion_engine_t *e)
+{
+    if (!e->online && !e->fault_latched) return false;
+    e->online=true;
+    return engine_finish(e,true);
+}
+
 static bool engine_open(motion_engine_t *e, uint64_t session, motion_bus_fn bus_fn,
                         motion_clock_fn clock_fn, void *ctx)
 {
     if (e->online || !bus_fn || !clock_fn || !motion_open(&e->policy, session, clock_fn(ctx)))
         return false;
     e->enable = (enable_check_t){0};
+#if STICK_LOCAL_LOOP
+    if (e->playout) *e->playout = (playout_t){0};
+#endif
     e->bus = bus_fn;
     e->clock = clock_fn;
     e->ctx = ctx;
@@ -225,7 +304,13 @@ static bool engine_monitor(motion_engine_t *e)
 {
     // Spread independent safety observations across supervisor ticks.
     switch (e->monitor++ % 7) {
-    case 0: return engine_expect(e, 64, 1, 1);
+    case 0: {
+        int32_t torque[9];
+        if (!engine_read(e,64,1,torque)) return false;
+        for (unsigned i=0;i<9;++i)
+            if (torque[i] != !motion_passive(&e->policy,i)) return engine_mismatch(e,i,torque[i]);
+        return true;
+    }
     case 1: return engine_expect(e, 98, 1, 15);
     case 2: return engine_pwm(e, e->cap);
     case 3: return engine_telemetry(e, 70);
@@ -235,26 +320,79 @@ static bool engine_monitor(motion_engine_t *e)
         int32_t pos[9];
         if (!engine_read(e, 132, 4, pos)) return false;
         for (unsigned i = 0; i < 9; ++i)
-            if (!motion_in_range(i, pos[i])) return false;
+            if (!motion_observed(&e->policy,i,pos[i])) return engine_mismatch(e,i,pos[i]);
         return true;
     }
     }
 }
+
+#if STICK_LOCAL_LOOP
+static bool engine_playout(motion_engine_t *e);
+
+static void engine_pause(motion_engine_t *e)
+{
+    playout_t *q=e->playout;
+    if (!q->paused) ++q->pauses;
+    q->paused=true;
+    q->count=0;
+    q->have_origin=q->blending=false;
+}
+
+// A missing stream freezes the last delivered servo target. Discard queued
+// animation knots. Local encoder, key and health polling never pause.
+static void engine_check_gap(motion_engine_t *e, uint32_t now)
+{
+    if (!e->policy.hold_on_gap || e->policy.phase!=MOTION_ACTIVE ||
+        !e->playout || e->playout->paused) return;
+    for (unsigned g=0;g<MOTION_GROUPS;++g)
+        if (now-e->policy.refreshed[g]>=MOTION_LEASE_MS) {
+            engine_pause(e);
+            return;
+        }
+}
+#endif
 
 static bool engine_poll(motion_engine_t *e, bool key_down, bool link_ok)
 {
     if (!e->online) return false;
     uint32_t now = engine_now(e);
     motion_phase_t phase = e->policy.phase;
+    if (key_down && phase>=MOTION_ARMED) {
+        engine_emergency_stop(e);
+        return false;
+    }
     if (!link_ok || motion_key(&e->policy, now, key_down) == MOTION_REQUIRE_OFF) goto fail;
     if (phase != MOTION_ARMED && e->policy.phase == MOTION_ARMED) {
         e->off_verified = false;
         if (!engine_config(e)) goto fail;
     }
     if (e->policy.phase == MOTION_ACTIVE && now - e->monitored_ms >= 15) {
-        if (!engine_monitor(e)) goto fail;
+        if (!engine_monitor(e)) {
+#if STICK_LOCAL_LOOP
+            // A single voltage or temperature sample outside the configured
+            // operating window pauses playout. Re-read locally before any
+            // more movement. Never retry a transport error or servo fault.
+            if (!e->policy.hold_on_gap || !e->playout || !e->monitor_id ||
+                (e->monitor_address!=144 && e->monitor_address!=146)) goto fail;
+            engine_pause(e);
+            if (!engine_telemetry(e,144) || !engine_telemetry(e,70)) goto fail;
+#else
+            goto fail;
+#endif
+        }
         e->monitored_ms = now;
     }
+#if STICK_LOCAL_LOOP
+    if (e->playout && e->policy.phase == MOTION_ACTIVE) {
+        playout_t *q=e->playout;
+        if (q->local && (!q->sampled || engine_now(e)-q->sampled_ms >= 15)) {
+            engine_rows_t rows;
+            if (!engine_block(e,132,4,rows)) goto fail;
+        }
+        engine_check_gap(e,engine_now(e));
+        if (!engine_playout(e)) goto fail;
+    }
+#endif
     if (motion_poll(&e->policy, engine_now(e), true) != MOTION_REQUIRE_OFF) return true;
 fail:
     engine_stop(e);
@@ -372,6 +510,28 @@ static bool engine_defer_read(motion_engine_t *e, motion_stamp_t stamp, const ui
 static int engine_forward(motion_engine_t *e, motion_stamp_t stamp, const uint8_t *frame,
                           size_t n, uint8_t *train, size_t capacity)
 {
+#if STICK_LOCAL_LOOP
+    // The only dispatch path for preload, enable, direct and interpolated
+    // targets. Keep actual reads and the independent all-ID stop untouched.
+    uint8_t filtered[MOTION_POSE_BYTES];
+    if (e->policy.passive && frame[7]==0x83) {
+        if (n<16 || n>sizeof filtered || (frame[8]!=64 && frame[8]!=116)) return -1;
+        unsigned stride=frame[8]==64 ? 2 : 5;
+        if (frame[10]!=stride-1 || (n-14)%stride) return -1;
+        memcpy(filtered,frame,12);
+        size_t end=12;
+        for (size_t k=12;k<n-2;k+=stride) {
+            if (frame[k]<10 || frame[k]>18) return -1;
+            if (motion_passive(&e->policy,frame[k]-10)) continue;
+            memcpy(filtered+end,frame+k,stride);
+            end+=stride;
+        }
+        if (end==12) return 0; // Both antenna slots passive. No USB packet.
+        n=end+2;
+        engine_crc(filtered,n);
+        frame=filtered;
+    }
+#endif
 #if STICK_LAN_MOTION
     e->forwarding = true;
     e->forward_issued = stamp.issued_ms;
@@ -384,6 +544,133 @@ static int engine_forward(motion_engine_t *e, motion_stamp_t stamp, const uint8_
 #endif
     return result;
 }
+
+#if STICK_LOCAL_LOOP
+// Called from the independent 5 ms supervisor, including during TCP stalls.
+// Interpolate strictly between consecutive complete, validated targets.
+// Neither a partial step nor a feedback read renews a group lease.
+static bool engine_interpolate(motion_engine_t *e)
+{
+    playout_t *q=e->playout;
+    if (!q->local || !q->count || !q->have_origin || q->paused || q->blending) return true;
+    const playout_goal_t *g=&q->goals[0];
+    if (g->stamp.session!=e->policy.session) return false;
+    uint32_t span=g->stamp.issued_ms-q->origin_ms, age=engine_now(e)-g->stamp.issued_ms;
+    if (g->size!=MOTION_POSE_BYTES || !span || span>=MOTION_FRAME_MS ||
+        age>=PLAYOUT_MS || span+age<=PLAYOUT_MS) return true;
+    uint8_t step[MOTION_POSE_BYTES];
+    memcpy(step,g->frame,sizeof step);
+    uint32_t t=span+age-PLAYOUT_MS;
+    for (unsigned i=0;i<RELAY_IDS;++i) {
+        uint8_t *v=step+13+5*i;
+        unsigned tick=(q->origin[i]*(span-t)+engine_u16(v)*t+span/2)/span;
+        if (!motion_in_range(i,tick)) return false;
+        v[0]=tick;
+        v[1]=tick>>8;
+    }
+    engine_crc(step,sizeof step);
+    q->dispatch_sequence=g->stamp.sequence;
+    int result=engine_forward(e,g->stamp,step,sizeof step,NULL,0);
+    q->dispatch_sequence=0;
+    if (result==MOTION_USB_LATE) return true;
+    if (result!=0) return false;
+    ++q->steps;
+    return true;
+}
+
+// An empty queue holds the last servo goal without renewing any lease.
+static bool engine_playout(motion_engine_t *e)
+{
+    playout_t *q = e->playout;
+    uint32_t now = engine_now(e);
+    unsigned due = 0;
+    for (unsigned i=0; i<q->count; ++i) {
+        const playout_goal_t *g = &q->goals[i];
+        bool urgent = false;
+        for (unsigned k=0; k<MOTION_GROUPS; ++k)
+            if ((g->groups & (1u<<k)) && now-e->policy.refreshed[k] >= MOTION_LEASE_MS-40)
+                urgent = true;
+        if (urgent || now-g->stamp.issued_ms >= PLAYOUT_MS) due = i+1;
+    }
+    if (!due) return engine_interpolate(e);
+    // Drop superseded samples after a delayed tick instead of chasing a backlog.
+    uint8_t covered = 0;
+    for (unsigned i=due; i>0; --i) {
+        uint8_t mask = q->goals[i-1].groups;
+        if ((mask & covered) == mask) {
+            playout_remove(q,i-1);
+            --due;
+            ++q->skipped;
+        } else covered |= mask;
+    }
+    for (unsigned i=0; i<due; ++i) {
+        const playout_goal_t *g = &q->goals[0];
+        now = engine_now(e);
+        if (g->stamp.session != e->policy.session ||
+            motion_poll(&e->policy,now,true) == MOTION_REQUIRE_OFF) return false;
+        if (now-g->stamp.issued_ms >= MOTION_FRAME_MS) {
+            ++q->skipped;
+        } else {
+            q->dispatch_sequence = g->stamp.sequence;
+            const uint8_t *target=g->frame;
+            uint8_t ramp[MOTION_POSE_BYTES];
+            if (q->paused || q->blending) {
+                if (g->size!=MOTION_POSE_BYTES || !q->sampled ||
+                    now-q->sampled_ms>=MOTION_FRAME_MS) {
+                    q->dispatch_sequence=0;
+                    ++q->skipped;
+                    playout_remove(q,0);
+                    continue;
+                }
+                if (q->paused) {
+                    for (unsigned j=0;j<RELAY_IDS;++j) {
+                        if (motion_passive(&e->policy,j)) continue;
+                        int32_t raw=engine_i32(q->feedback+15*j+9);
+                        if (!motion_in_range(j,raw)) return false;
+                        q->anchor[j]=(uint16_t)raw;
+                    }
+                    q->blend_start=now;
+                }
+                // Blend only live targets from real feedback, over one
+                // former lease interval. Never replay the missing trajectory.
+                uint32_t t=now-q->blend_start;
+                if (t<MOTION_LEASE_MS) {
+                    memcpy(ramp,target,sizeof ramp);
+                    for (unsigned j=0;j<RELAY_IDS;++j) {
+                        if (motion_passive(&e->policy,j)) continue;
+                        uint8_t *v=ramp+13+5*j;
+                        unsigned tick=(q->anchor[j]*(MOTION_LEASE_MS-t)+engine_u16(v)*t)/MOTION_LEASE_MS;
+                        if (!motion_in_range(j,tick)) return false;
+                        v[0]=tick; v[1]=tick>>8;
+                    }
+                    engine_crc(ramp,sizeof ramp);
+                    target=ramp;
+                }
+            }
+            int result = engine_forward(e,g->stamp,target,g->size,NULL,0);
+            q->dispatch_sequence = 0;
+            if (result == MOTION_USB_LATE) ++q->skipped;
+            else if (result != 0) return false;
+            else {
+                if (q->paused || q->blending) {
+                    q->paused=false;
+                    q->blending=(now-q->blend_start<MOTION_LEASE_MS);
+                }
+                motion_delivered(&e->policy,g->groups,g->stamp.issued_ms);
+                q->have_origin=q->local && g->size==MOTION_POSE_BYTES;
+                if (q->have_origin) {
+                    q->origin_ms=g->stamp.issued_ms;
+                    for (unsigned j=0;j<RELAY_IDS;++j)
+                        q->origin[j]=engine_u16(target+13+5*j);
+                }
+                ++q->delivered;
+            }
+        }
+        playout_remove(q,0);
+    }
+    return true;
+}
+#endif
 
 static int engine_process(motion_engine_t *e, motion_stamp_t stamp, const uint8_t *frame, size_t n,
                           uint8_t *train, size_t capacity)
@@ -416,6 +703,20 @@ static int engine_process(motion_engine_t *e, motion_stamp_t stamp, const uint8_
         return 0;
     }
 #endif
+#if STICK_LOCAL_LOOP
+    // A V4 refresh requests the latest local sample, never a target.
+    if (e->policy.hold_on_gap && e->policy.phase==MOTION_ACTIVE && frame &&
+        n==23 && frame[7]==0x82 && frame[8]==132 && frame[10]==4) {
+        relay_read_t read;
+        if (!relay_read_request(frame,n,&read) || read.count!=9 ||
+            stamp.session!=e->policy.session || !stamp.sequence ||
+            stamp.sequence!=e->policy.sequence+1) goto fail;
+        for (unsigned i=0;i<9;++i) if (frame[12+i]!=10+i) goto fail;
+        e->policy.sequence=stamp.sequence;
+        engine_pause(e);
+        return 0;
+    }
+#endif
     motion_feedback_t f;
     f.verified = false;
     motion_phase_t previous = e->policy.phase;
@@ -443,6 +744,9 @@ static int engine_process(motion_engine_t *e, motion_stamp_t stamp, const uint8_
     }
     uint8_t position_groups = 0;
     uint32_t decision_ms = engine_now(e);
+#if STICK_LOCAL_LOOP
+    engine_check_gap(e,decision_ms);
+#endif
     motion_decision_t decision = motion_decide_checked(&e->policy, decision_ms, stamp, frame, n, &f,
                                                        preload ? &e->enable : NULL, &position_groups);
     if (decision == MOTION_REQUIRE_OFF) {
@@ -455,11 +759,15 @@ static int engine_process(motion_engine_t *e, motion_stamp_t stamp, const uint8_
         bool explicit_off = kind == WRITE_DISABLE && previous == MOTION_ACTIVE &&
                             stamp.sequence && stamp.sequence == prior_sequence + 1 &&
                             e->policy.session == stamp.session && e->policy.sequence == stamp.sequence;
-        if (!engine_stop(e) || !explicit_off || !e->off_verified) return -1;
+        if (!engine_finish(e,explicit_off) || !explicit_off || !e->off_verified) return -1;
         // Same authenticated socket may keep observing. Consume this arm.
         e->policy.phase = MOTION_WAIT_RELEASE;
         e->policy.since = engine_now(e);
         e->policy.preloaded = 0;
+        e->policy.passive = 0;
+#if STICK_LOCAL_LOOP
+        if (e->playout) *e->playout = (playout_t){.local=e->playout->local};
+#endif
         e->online = true;
         return 0;
     }
@@ -491,6 +799,21 @@ static int engine_process(motion_engine_t *e, motion_stamp_t stamp, const uint8_
         e->enabled_attempted = true;
         e->off_verified = false;
     } else if (decision != MOTION_PRELOAD && decision != MOTION_POSITION) goto fail;
+#if STICK_LOCAL_LOOP
+    if (decision == MOTION_POSITION && e->playout) {
+        if ((e->playout->paused || e->playout->blending) && n!=MOTION_POSE_BYTES)
+            return MOTION_GOAL_DROPPED;
+        if (!playout_push(e->playout, stamp, position_groups, frame, n)) goto fail;
+        // Do not make a near-deadline target wait for another supervisor tick.
+        bool urgent = decision_ms - stamp.issued_ms >= MOTION_FRAME_MS-10;
+        for (unsigned g=0; g<MOTION_GROUPS; ++g)
+            if ((position_groups & (1u<<g)) && decision_ms-e->policy.refreshed[g] >= MOTION_LEASE_MS-40)
+                urgent = true;
+        if (urgent && !engine_playout(e)) goto fail;
+        if (motion_poll(&e->policy,engine_now(e),true) == MOTION_REQUIRE_OFF) goto fail;
+        return 0; // Accepted for scheduling. USB delivery updates the lease separately.
+    }
+#endif
     if (preload) e->enable.check = "preload_usb";
     int result = engine_forward(e, stamp, frame, n, NULL, 0);
 #if STICK_LAN_MOTION

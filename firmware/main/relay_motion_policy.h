@@ -81,7 +81,9 @@ typedef struct {
     motion_phase_t phase;
     uint64_t session;
     uint32_t sequence, since, refreshed[MOTION_GROUPS];
+    bool hold_on_gap; // Negotiated only for paired local sessions.
     uint8_t preloaded;
+    uint8_t passive; // bit 0 = ID 17, bit 1 = ID 18. Fixed until verified disable.
     int32_t initial[RELAY_IDS];
 } motion_policy_t;
 
@@ -139,12 +141,12 @@ static motion_decision_t motion_poll(motion_policy_t *s, uint32_t now, bool heal
     if (!healthy || s->phase == MOTION_STOPPING) return motion_stop(s);
     if (s->phase == MOTION_ACTIVE) {
         for (unsigned i = 0; i < MOTION_GROUPS; ++i)
-            if (now - s->refreshed[i] >= MOTION_LEASE_MS) return motion_stop(s);
+            if (!s->hold_on_gap && now - s->refreshed[i] >= MOTION_LEASE_MS) return motion_stop(s);
     } else if (s->phase >= MOTION_PRELOADING) {
         if (now - s->since >= MOTION_LEASE_MS) return motion_stop(s);
     } else if (s->phase == MOTION_ARMED && now - s->since >= MOTION_ARM_MS) {
         // The unused gesture expires before any preload or motor write.
-        // Keep read access and require a new authorization.
+        // Keep read access and require release followed by a fresh press.
         s->phase = MOTION_WAIT_RELEASE;
         s->since = now;
     }
@@ -184,6 +186,23 @@ static motion_decision_t motion_key(motion_policy_t *s, uint32_t now, bool down)
 }
 
 // Each position must be inside the calibrated limits.
+static bool motion_passive(const motion_policy_t *s, unsigned i)
+{
+    return i >= 7 && i < 9 && (s->passive & (1u << (i-7)));
+}
+
+static bool motion_boundary(int32_t pos)
+{
+    return pos == -1 || pos == 0 || pos == 4095 || pos == 4096;
+}
+
+static bool motion_observed(const motion_policy_t *s, unsigned i, int32_t pos)
+{
+    if (!motion_passive(s,i)) return motion_in_range(i,pos);
+    // An unpowered antenna may settle inward. Never authorize another turn.
+    return pos >= -1 && pos <= 4096;
+}
+
 static bool motion_at_goal(unsigned i, int32_t measured, int32_t goal)
 {
     return motion_in_range(i, goal) && motion_in_range(i, measured) &&
@@ -203,7 +222,16 @@ static motion_pose_check_t motion_check_pose(const motion_policy_t *s, const mot
         motion_pose_check_t mismatch;
         // The stored goal can track the encoder while torque is off.
         // Keep all three positions in one one-tick band around the fixed request.
-        if (f->torque[i] != enabled) mismatch = MOTION_POSE_TORQUE;
+        if (motion_passive(s,i)) {
+            if (f->torque[i]) mismatch = MOTION_POSE_TORQUE;
+            else if (!motion_observed(s,i,present) || present < initial-1 || present > initial+1) mismatch = MOTION_POSE_PRESENT;
+            else if (!motion_observed(s,i,goal) || goal < initial-1 || goal > initial+1) mismatch = MOTION_POSE_GOAL;
+            else continue;
+        }
+        else if (f->torque[i] != enabled) mismatch = MOTION_POSE_TORQUE;
+#if STICK_LOCAL_LOOP
+        else if (i>=7 && (motion_boundary(present) || motion_boundary(goal))) mismatch = MOTION_POSE_PRESENT;
+#endif
         else if (!motion_at_goal(i, present, initial)) mismatch = MOTION_POSE_PRESENT;
         else if (!motion_at_goal(i, goal, initial) || !motion_at_goal(i, goal, present))
             mismatch = MOTION_POSE_GOAL;
@@ -266,7 +294,7 @@ static motion_decision_t motion_decide_checked(motion_policy_t *s, uint32_t now,
         }
         // Only a valid, active setpoint can be consumed without dispatch.
         // The normal authorization, group and ordering checks still apply.
-        if (s->phase != MOTION_ACTIVE || age >= MOTION_LEASE_MS ||
+        if (s->phase != MOTION_ACTIVE || age >= (s->hold_on_gap ? (uint32_t)INT32_MAX : MOTION_LEASE_MS) ||
             w.kind != WRITE_GOAL) return motion_stop(s);
 #else
         return motion_stop(s);
@@ -295,8 +323,14 @@ static motion_decision_t motion_decide_checked(motion_policy_t *s, uint32_t now,
     }
     if (s->phase == MOTION_ARMED) {
         if (!f || !f->verified) return motion_stop(s);
+#if STICK_LOCAL_LOOP
+        // Decide exclusively from the local, torque-off sample. The host's
+        // neutral slot is a consistency check and is never sent to this ID.
+        for (unsigned i=7; i<9; ++i)
+            if (motion_boundary(f->present[i])) s->passive |= 1u << (i-7);
+#endif
         for (unsigned i = 0; i < RELAY_IDS; ++i)
-            if (f->torque[i] || !motion_in_range(i, f->present[i])) {
+            if (f->torque[i] || !motion_observed(s,i,f->present[i])) {
                 if (detail) {
                     detail->check = f->torque[i] ? "initial_torque" : "initial_range";
                     detail->mismatch_id = 10+i;
@@ -310,7 +344,8 @@ static motion_decision_t motion_decide_checked(motion_policy_t *s, uint32_t now,
     if (s->phase != MOTION_PRELOADING || (s->preloaded & groups))
         return motion_stop(s);
     for (unsigned i = 0; i < w.count; ++i)
-        if (!motion_at_goal(w.first+i, s->initial[w.first+i], w.ticks[i])) {
+        if (motion_passive(s,w.first+i) ? w.ticks[i] != 2048 :
+            !motion_at_goal(w.first+i, s->initial[w.first+i], w.ticks[i])) {
             motion_mismatch(detail, "preload_request", w.first+i, s->initial[w.first+i], w.ticks[i]);
             return motion_stop(s);
         }
@@ -318,7 +353,7 @@ static motion_decision_t motion_decide_checked(motion_policy_t *s, uint32_t now,
     // accepted, its slots hold the original local sample. Freeze the raw
     // requests after validating the entire group. Never rebase on feedback.
     for (unsigned i = 0; i < w.count; ++i)
-        s->initial[w.first+i] = w.ticks[i];
+        if (!motion_passive(s,w.first+i)) s->initial[w.first+i] = w.ticks[i];
     s->preloaded |= groups;
     return MOTION_PRELOAD;
 }

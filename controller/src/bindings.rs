@@ -616,6 +616,8 @@ impl ReachyMiniPyControlLoop {
 fn reachy_mini_motor_controller(m: &Bound<'_, PyModule>) -> PyResult<()> {
     pyo3_log::init();
 
+    m.add("ANTENNA_ISOLATION", 1)?;
+    m.add("MOTION_HOLD", 1)?;
     m.add_class::<ReachyMiniMotorController>()?;
     m.add_class::<ReachyMiniPyControlLoop>()?;
     m.add_class::<FullBodyPosition>()?;

@@ -206,10 +206,27 @@ def require_healthy_faults(data):
             raise RuntimeError(f'Motor {mid} failed the read-only health check')
 
 
-def antenna_warning(positions):
+def configure_transport(status, controller):
+    # A saved pairing may still be running the original /3 firmware.
+    for key in ('STICKS3_LOCAL_LOOP', 'STICKS3_HOLD', 'STICKS3_ANTENNA_ISOLATION'):
+        os.environ.pop(key, None)
+    if (status.get('motion_protocol') != 3 or status.get('motion_hold') is not True
+            or getattr(controller, 'MOTION_HOLD', None) != 1):
+        return
+    os.environ['STICKS3_LOCAL_LOOP'] = '3'
+    os.environ['STICKS3_HOLD'] = '1'
+    if (status.get('antenna_isolation') == 1
+            and getattr(controller, 'ANTENNA_ISOLATION', None) == 1):
+        os.environ['STICKS3_ANTENNA_ISOLATION'] = '1'
+
+
+def antenna_warning(positions, *, isolation=False):
     # The native controller reports signed XL330 angles relative to tick 2048.
     # Consume existing cached feedback only. Never wrap or clamp a starting goal.
-    if any(not -math.pi <= angle < math.pi for angle in positions):
+    if any(not -math.pi <= angle < math.pi
+           and not (isolation and math.isfinite(angle)
+                    and round(angle * 2048 / math.pi + 2048) in (-1, 4096))
+           for angle in positions):
         return ('An antenna crossed its single-turn limit. With motors off, position the antennas '
                 'halfway up and cycle Reachy motor power before enabling.')
     return None
@@ -337,7 +354,9 @@ def build_app(factory, args, address, mac, access, interface, *, reader=read_end
         problem = state['transport_error']
         if state['healthy'] and backend is not None and not status.get('motion_active'):
             try:
-                problem = antenna_warning(backend.c.get_last_position().antennas)
+                problem = antenna_warning(
+                    backend.c.get_last_position().antennas,
+                    isolation=os.getenv('STICKS3_ANTENNA_ISOLATION') == '1')
             except RuntimeError:
                 problem = 'Motor feedback unavailable. Wait for the Stick connection.'
         return {'armed': status.get('motion_armed') is True and not problem,
@@ -412,6 +431,11 @@ def build_app(factory, args, address, mac, access, interface, *, reader=read_end
                 if not ready():
                     raise RuntimeError('Pollen backend unavailable')
             except Exception as exc:
+                if (stage == 'status read' and isinstance(exc, OSError) and previous
+                        and previous.get('motion_active') is True and previous.get('hold_session') is True
+                        and os.getenv('STICKS3_HOLD') == '1' and ready()):
+                    # The authenticated native connection owns recovery.
+                    continue
                 state['healthy'] = False
                 state['status'] = None
                 reason = last_session_failure(status, previous, address, mac)
@@ -444,7 +468,8 @@ def build_app(factory, args, address, mac, access, interface, *, reader=read_end
     async def lifespan(_app):
         watcher = None
         try:
-            await checked(False)
+            import reachy_mini_motor_controller
+            configure_transport(await checked(False), reachy_mini_motor_controller)
             require_torque_off(await read('/torque'))
             require_healthy_faults(await read('/faults'))
             # The native controller consumes the credentials at construction.

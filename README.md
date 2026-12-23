@@ -116,7 +116,11 @@ boot). A brief connection signal alone does not mean Reachy is ready. Check
 
 Connection leaves the motors off. Clear the area around Reachy, release the blue A button and click **Enable motors** once. Wait for **TORQUE ON**. Open **Expressions** and choose a movement. You can play more expressions without enabling again.
 
-Use **Disable motors** when finished. **Press blue A to stop in an emergency.** After a stop or a lost connection, reconnect and enable again. Motion never resumes automatically.
+Use **Disable motors** when finished. **Press blue A to stop in an emergency.** After an emergency stop, reconnect and enable again.
+
+**Building from main** — The updated desktop controller and paired firmware work together. The Stick buffers motion and reads motor positions locally. If Wi-Fi drops during an active movement, the Stick discards queued targets and can keep the motors powered. The same controller can resume automatically from the measured pose when the connection returns. Press **A** before handling Reachy if you lose the connection. An antenna at the encoder boundary can stay unpowered while the other joints move.
+
+The 0.9.36 installer predates this change. With older firmware, a lost session still requires reconnecting and enabling again.
 
 The desktop player uses Pollen’s original recordings. When a sample exceeds calibrated travel, the player reduces the head pose toward neutral as a unit and limits antenna travel. The files and timing stay intact. The Stick still checks the targets independently.
 
@@ -127,6 +131,10 @@ Browse the catalog and install trusted apps on the Windows PC. Apps use a separa
 ## Compatibility and privacy
 
 Use matching STICKY-DXL/3 firmware and controller builds. Other firmware may fail the handshake. The desktop gateway listens on 127.0.0.1 port 18001. No external robot service is required. The app keeps pairing data under `%LOCALAPPDATA%\Sticky Reachy Standalone`. Keep this folder and any device backups private. The Wi-Fi password is provisioned over USB and stored on the device. Treat physical access to its flash as access to the credentials.
+
+## Roadmap
+
+- **Video streaming** — Explore a live preview from Reachy’s USB camera through the StickS3 to the desktop app over local Wi-Fi. Keep the camera off by default, show when streaming is active and provide a stop control. Test frame rate and latency during motion before enabling it in a release.
 
 ## Build on Windows x64
 

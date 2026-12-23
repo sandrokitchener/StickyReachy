@@ -2,6 +2,9 @@
 #include "relay_motion_policy.h"
 
 #define MOTION_HELLO "STICKY-DXL/3\n"
+#define HOLD_HELLO "STICKY-DXL/4\n"
+#define RESUME_HELLO "STICKY-DXL/R\n"
+#define LOCAL_HELLO "STICKY-DXL/L\n"
 enum { WIRE_HEADER = 10, WIRE_TAG = 32, WIRE_PACKET = MOTION_POSE_BYTES,
        WIRE_MAX = WIRE_HEADER + WIRE_PACKET + WIRE_TAG };
 typedef bool (*motion_mac_fn)(void *, const uint8_t *, size_t, uint8_t[WIRE_TAG]);
@@ -11,7 +14,8 @@ typedef struct {
     uint64_t session;
     uint32_t sequence;
     uint8_t challenge[20];
-    bool authenticated;
+    bool authenticated, local, hold;
+    const uint8_t *resume_owner;
 } motion_wire_t;
 
 static void wire_close(motion_wire_t *w)
@@ -43,9 +47,18 @@ static bool wire_match(motion_wire_t *w, const uint8_t *signed_data, size_t n, c
 
 static bool wire_auth(motion_wire_t *w, const uint8_t response[32])
 {
-    uint8_t signed_data[sizeof(MOTION_HELLO)-1 + 20] = MOTION_HELLO;
-    memcpy(signed_data + sizeof(MOTION_HELLO)-1, w->challenge, 20);
-    if (!w->session || w->authenticated || !wire_match(w, signed_data, sizeof(signed_data), response)) {
+    uint8_t signed_data[sizeof(MOTION_HELLO)-1 + 20 + 16];
+    const char *prefix=w->resume_owner ? RESUME_HELLO : w->hold ? HOLD_HELLO :
+                       w->local ? LOCAL_HELLO : MOTION_HELLO;
+    size_t len=sizeof(MOTION_HELLO)-1;
+    memcpy(signed_data,prefix,len);
+    memcpy(signed_data+len,w->challenge,20);
+    len+=20;
+    if (w->resume_owner) {
+        memcpy(signed_data+len,w->resume_owner,16);
+        len+=16;
+    }
+    if (!w->session || w->authenticated || !wire_match(w, signed_data, len, response)) {
         wire_close(w);
         return false;
     }
@@ -69,7 +82,8 @@ static bool wire_verify(motion_wire_t *w, uint32_t now, const uint8_t *frame, si
         // Only the locked engine knows whether a late frame can be discarded.
         admissible = admissible || motion_skippable(frame+WIRE_HEADER, frame[0], now-issued,
                                                      MOTION_IDLE_READ_RETRY_LIMIT_MS) ||
-                     (now-issued < MOTION_LEASE_MS &&
+                     (w->hold && now-issued<INT32_MAX && frame[0]==23 && frame[WIRE_HEADER+7]==0x82) ||
+                     (now-issued < (w->hold ? (uint32_t)INT32_MAX : MOTION_LEASE_MS) &&
                       motion_classify(frame+WIRE_HEADER, frame[0]).kind == WRITE_GOAL);
 #endif
         if (seq && seq == w->sequence+1 && admissible &&

@@ -31,8 +31,27 @@ static size_t frame(uint8_t *out, const uint8_t nonce[16], uint32_t seq, uint32_
     assert(fake_mac(NULL,signed_bytes,16+10+n,out+10+n));
     return 10+n+32;
 }
+static void resume_proof(void)
+{
+    uint8_t owner[16]={7}, nonce[16]={8}, proof[32];
+    uint8_t signed_bytes[sizeof(RESUME_HELLO)-1+20+16]=RESUME_HELLO;
+    motion_wire_t w;
+    wire_begin(&w,3,nonce,500,fake_mac,NULL);
+    w.local=w.hold=true;
+    w.resume_owner=owner;
+    memcpy(signed_bytes+sizeof(RESUME_HELLO)-1,w.challenge,20);
+    memcpy(signed_bytes+sizeof(RESUME_HELLO)-1+20,owner,16);
+    assert(fake_mac(NULL,signed_bytes,sizeof signed_bytes,proof));
+    assert(wire_auth(&w,proof));
+    wire_begin(&w,4,nonce,500,fake_mac,NULL);
+    w.local=w.hold=true;
+    w.resume_owner=nonce;
+    assert(!wire_auth(&w,proof));
+}
+
 int main(void)
 {
+    resume_proof();
     uint8_t nonce[16]={1}, other[16]={2}, data[96], mac[32]={0}; motion_stamp_t stamp;
     motion_wire_t w;
     wire_begin(&w,7,nonce,1000,fake_mac,NULL); auth(&w,nonce,1000);
@@ -57,5 +76,16 @@ int main(void)
     assert(!wire_auth(&w,mac));
     wire_begin(&w,16,nonce,1900,fake_mac,NULL); auth(&w,nonce,1900); wire_close(&w);
     n=frame(data,nonce,1,1900); assert(!wire_verify(&w,1901,data,n,&stamp));
+    // The selected transport is part of the authenticated hello.
+    uint8_t local[sizeof(LOCAL_HELLO)-1+20]=LOCAL_HELLO;
+    wire_begin(&w,17,nonce,2000,fake_mac,NULL);
+    memcpy(local+sizeof(LOCAL_HELLO)-1,w.challenge,20);
+    assert(fake_mac(NULL,local,sizeof(local),mac));
+    assert(!wire_auth(&w,mac));
+    wire_begin(&w,18,nonce,2000,fake_mac,NULL);
+    w.local=true;
+    assert(wire_auth(&w,mac));
+    n=frame(data,nonce,1,2001);
+    assert(wire_verify(&w,2002,data,n,&stamp));
     return 0;
 }

@@ -11,6 +11,28 @@ from sticky.sticky_gateway import StickyGateway
 from sticky.sticky_motion_daemon import DESKTOP_PORT, serve
 
 
+class TransportTests(unittest.TestCase):
+    @patch.dict('os.environ', {})
+    def test_negotiate_and_fall_back(self):
+        import os
+        from types import SimpleNamespace
+        from sticky.sticky_motion_daemon import configure_transport, antenna_warning
+        controller = SimpleNamespace(MOTION_HOLD=1, ANTENNA_ISOLATION=1)
+        status = dict(motion_protocol=3, motion_hold=True, antenna_isolation=1)
+        configure_transport(status, controller)
+        self.assertEqual(os.environ['STICKS3_HOLD'], '1')
+        self.assertEqual(os.environ['STICKS3_ANTENNA_ISOLATION'], '1')
+        for firmware, native in [({}, controller), (status, object())]:
+            configure_transport(firmware, native)
+            self.assertNotIn('STICKS3_LOCAL_LOOP', os.environ)
+            self.assertNotIn('STICKS3_ANTENNA_ISOLATION', os.environ)
+            self.assertNotIn('STICKS3_HOLD', os.environ)
+        import math
+        self.assertIsNone(antenna_warning([math.pi, 0], isolation=True))
+        self.assertTrue(antenna_warning([math.pi, 0]))
+        self.assertTrue(antenna_warning([math.pi + 0.1, 0], isolation=True))
+
+
 class DockStartupTests(unittest.TestCase):
     def setUp(self):
         self.status = dict(network_mode='station', station_ip='192.168.1.5', station_mac='paired',

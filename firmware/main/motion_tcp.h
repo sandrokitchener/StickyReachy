@@ -17,7 +17,12 @@ _Static_assert(sizeof(STICK_MOTION_TOKEN) >= 33 && sizeof(STICK_MOTION_TOKEN) <=
 
 // All engine state is serialized by bus. Only the Wi-Fi event loop updates
 // association. Odd means connected. Any leave/rejoin changes the generation.
+#if STICK_LOCAL_LOOP
+static playout_t playout;
+static motion_engine_t engine = {.playout = &playout};
+#else
 static motion_engine_t engine;
+#endif
 static motion_link_t bound_link;
 #if STICK_LAN_MOTION
 static atomic_uint motion_late_reads, motion_late_goals;
@@ -72,6 +77,9 @@ static uint32_t command_sequence;
 static int motion_failed(const char *stage, uint32_t seq, const uint8_t *p, size_t n,
                          int index, uint32_t elapsed)
 {
+#if STICK_LOCAL_LOOP
+    if (playout.dispatch_sequence) seq = playout.dispatch_sequence;
+#endif
     if (!failure_recorded) {
         int op = p && n >= 10 ? (int)p[7] : -1;
         motion_failure = (motion_failure_t){
@@ -150,7 +158,16 @@ static int motion_usb(void *ctx, const uint8_t *packet, size_t n, uint8_t *train
     if (read && (!train || capacity < req.count * RELAY_STATUS_MAX))
         return motion_failed("usb_capacity", command_sequence, packet, n, -1, 0);
     xQueueReset(rx);
-    if (!motion_usb_allowed(&engine, bound_link, current_link(), !gpio_get_level(GPIO_NUM_11)))
+    motion_link_t link=current_link();
+#if STICK_LOCAL_LOOP
+    // If Wi-Fi changes during dispatch, skip the write. USB and key
+    // failures still take the normal stop path.
+    if (!read && packet[8]==116 && engine.policy.hold_on_gap &&
+        engine.policy.phase==MOTION_ACTIVE && gpio_get_level(GPIO_NUM_11) &&
+        link.usb_ready && link.usb==bound_link.usb && !motion_attached(bound_link,link))
+        return MOTION_USB_LATE;
+#endif
+    if (!motion_usb_allowed(&engine, bound_link, link, !gpio_get_level(GPIO_NUM_11)))
         return motion_failed("usb_guard", command_sequence, packet, n, -1, 0);
     // Last check at the physical dispatch boundary, after preparation and
     // feedback. The lease clock alone is too permissive for an enable.
@@ -198,12 +215,15 @@ static void motion_supervisor(void *arg)
 {
     for (;;) {
         xSemaphoreTake(bus, portMAX_DELAY);
-        if (engine.online) {
+        if (engine.fault_latched && !gpio_get_level(GPIO_NUM_11)) {
+            engine_emergency_stop(&engine);
+        } else if (engine.online) {
             motion_link_t current = current_link();
             bool down = !gpio_get_level(GPIO_NUM_11);
-            if (!motion_tick(&engine, bound_link, current, down))
+            if (!motion_tick(&engine, bound_link, current, down)) {
                 motion_failed(!motion_attached(bound_link, current) ? "link" :
                               down ? "key" : "supervisor", engine.policy.sequence, NULL, 0, -1, 0);
+            }
         }
         xSemaphoreGive(bus);
         pause_ms(5);
@@ -231,7 +251,17 @@ static void motion_run(int fd, mbedtls_md_context_t *mac)
     if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes)) ||
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) ||
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) ||
-        !relay_socket_read(&fd, hello, sizeof(hello)) || memcmp(hello, MOTION_HELLO, sizeof(hello))) return;
+        !relay_socket_read(&fd, hello, sizeof(hello))) return;
+    bool local=false;
+#if STICK_LOCAL_LOOP
+    static uint8_t owner[16];
+    bool resume=!memcmp(hello,RESUME_HELLO,sizeof hello);
+    bool hold=resume || !memcmp(hello,HOLD_HELLO,sizeof hello);
+#endif
+#if STICK_LOCAL_LOOP
+    local = hold || !memcmp(hello,LOCAL_HELLO,sizeof hello);
+#endif
+    if (!local && memcmp(hello,MOTION_HELLO,sizeof hello)) return;
 #if STICK_LAN
     const unsigned ap = link.generation;
     if (lan_snapshot().generation != ap) return;
@@ -242,6 +272,11 @@ static void motion_run(int fd, mbedtls_md_context_t *mac)
     esp_fill_random(nonce, sizeof(nonce)); // Wi-Fi is running and a station is associated.
     motion_wire_t wire;
     wire_begin(&wire, ++generation, nonce, clock_ms(), motion_mac, mac);
+    wire.local=local;
+#if STICK_LOCAL_LOOP
+    wire.hold=hold;
+    if (resume) wire.resume_owner=owner;
+#endif
     if (!relay_socket_send(fd, wire.challenge, sizeof(wire.challenge)) ||
         !relay_socket_read(&fd, auth, sizeof(auth)) || !wire_auth(&wire, auth)) return;
     xSemaphoreTake(bus, portMAX_DELAY);
@@ -251,15 +286,31 @@ static void motion_run(int fd, mbedtls_md_context_t *mac)
 #else
     bool ok = current.ap == ap && current.usb_ready &&
 #endif
+#if STICK_LOCAL_LOOP
+              (resume ? motion_resume(&engine,bound_link,current,generation,!gpio_get_level(GPIO_NUM_11)) :
+                       engine_open(&engine,generation,motion_usb,motion_time,NULL));
+#else
               engine_open(&engine, generation, motion_usb, motion_time, NULL);
+#endif
     if (ok) {
         bound_link = current;
+#if STICK_LOCAL_LOOP
+        playout.local=local;
+        engine.policy.hold_on_gap=hold;
+        if (hold && !resume) memcpy(owner,nonce,sizeof owner);
+        if (resume) engine.policy.since=wire_u32(wire.challenge+16);
+#endif
         motion_failure = (motion_failure_t){0};
         failure_recorded = false;
         command_sequence = 0;
     }
     xSemaphoreGive(bus);
-    if (!ok) return;
+    if (!ok) {
+#if STICK_LOCAL_LOOP
+        if (resume) relay_socket_send(fd,"OFF",3);
+#endif
+        return;
+    }
 
     uint8_t frame[WIRE_MAX], reply[1+RELAY_TRAIN_MAX] = {6};
     const char *stage = "wire_send";
@@ -288,9 +339,17 @@ static void motion_run(int fd, mbedtls_md_context_t *mac)
         reply[0] = 0x06;
         stage = "link";
         started = stamp.issued_ms;
+#if STICK_LOCAL_LOOP
+        if (hold && engine.online && engine.policy.phase==MOTION_ACTIVE &&
+            !motion_attached(bound_link,current_link())) {
+            xSemaphoreGive(bus);
+            break;
+        }
+#endif
         if (engine.online && motion_attached(bound_link, current_link())) {
             command_sequence = stamp.sequence;
-            stage = clock_ms() - started >= MOTION_FRAME_MS ? "dispatch_expired" : "policy";
+            uint32_t dispatch = clock_ms();
+            stage = dispatch - started >= MOTION_FRAME_MS ? "dispatch_expired" : "policy";
             count = engine_process(&engine, stamp, frame + WIRE_HEADER, frame[0],
                                    reply + 1, RELAY_TRAIN_MAX);
         }
@@ -309,8 +368,36 @@ static void motion_run(int fd, mbedtls_md_context_t *mac)
 #endif
 #if STICK_LAN
         if (count >= 0 && !motion_attached(bound_link, current_link())) {
+#if STICK_LOCAL_LOOP
+            if (hold && engine.online && engine.policy.phase==MOTION_ACTIVE) {
+                xSemaphoreGive(bus);
+                break;
+            }
+#endif
             stage = "link";
             count = -1;
+        }
+#endif
+#if STICK_LOCAL_LOOP
+        // Enable, active setpoints and V4 refresh carry a snapshot. Copy it while
+        // locked, but authenticate and transmit after releasing the USB bus.
+        bool feedback = local && count==0 && engine.policy.phase==MOTION_ACTIVE &&
+                        (frame[WIRE_HEADER+7]==0x83 ||
+                         (hold && frame[WIRE_HEADER+7]==0x82 && reply[0]==6));
+        if (feedback) {
+            if (hold && (!playout.sampled || clock_ms()-playout.sampled_ms>=MOTION_FRAME_MS)) {
+                engine_rows_t rows;
+                if (!engine_block(&engine,132,4,rows)) playout.sampled=false;
+            }
+            if (!playout.sampled || clock_ms()-playout.sampled_ms>=MOTION_FRAME_MS) {
+                stage="feedback_stale";
+                count=-1;
+            } else {
+                memcpy(reply+1,&stamp.sequence,4);
+                memcpy(reply+5,&playout.sampled_ms,4);
+                memcpy(reply+9,playout.feedback,sizeof playout.feedback);
+                count=8+sizeof playout.feedback;
+            }
         }
 #endif
         if (count < 0) {
@@ -321,6 +408,15 @@ static void motion_run(int fd, mbedtls_md_context_t *mac)
         if (count < 0) break;
         stage = "wire_send";
         started = clock_ms();
+#if STICK_LOCAL_LOOP
+        if (feedback) {
+            uint8_t data[3+16+9+sizeof playout.feedback]={'F','B','3'};
+            memcpy(data+3,nonce,16);
+            memcpy(data+19,reply,1u+count);
+            if (!motion_mac(mac,data,sizeof data,reply+1+count)) break;
+            count+=WIRE_TAG;
+        }
+#endif
         ok = relay_socket_send(fd, reply, 1u + count);
 #if STICK_LAN_MOTION
         if (ok && reply[0] == MOTION_NAK) ++motion_late_reads;
@@ -330,6 +426,16 @@ static void motion_run(int fd, mbedtls_md_context_t *mac)
     uint32_t elapsed = clock_ms() - started;
     wire_close(&wire);
     xSemaphoreTake(bus, portMAX_DELAY);
+#if STICK_LOCAL_LOOP
+    if (hold && engine.online && engine.policy.phase==MOTION_ACTIVE &&
+        !failure_recorded && gpio_get_level(GPIO_NUM_11) &&
+        (!strcmp(stage,"wire_header") || !strcmp(stage,"wire_payload") ||
+         !strcmp(stage,"wire_send") || !strcmp(stage,"link"))) {
+        engine_pause(&engine);
+        xSemaphoreGive(bus);
+        return;
+    }
+#endif
     motion_failed(stage, seq, NULL, 0, -1, elapsed);
     if (engine.online) engine_stop(&engine);
     xSemaphoreGive(bus);

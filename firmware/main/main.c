@@ -740,7 +740,7 @@ static esp_err_t handle(httpd_req_t *req)
     else if (!strncmp(req->uri, "/antenna?", 9))
         return reject(req, "400 Bad Request", "Expected id=17 or id=18");
 
-    char reply[2816];
+    char reply[3328];
     xSemaphoreTake(bus, portMAX_DELAY);
     bool ready = serial && !disconnected;
 #if STICK_DXL_MOTION_RELAY
@@ -757,6 +757,19 @@ static esp_err_t handle(httpd_req_t *req)
         const bool online = engine.online;
         const bool diagnostics = !online;
         const motion_phase_t phase = engine.policy.phase;
+#if STICK_LOCAL_LOOP
+        const unsigned queued = playout.count, delivered = playout.delivered, skipped = playout.skipped;
+        const unsigned samples=playout.samples, steps=playout.steps;
+        const bool local_loop=online && playout.local;
+        const unsigned passive=online ? engine.policy.passive : 0;
+        const bool hold_session=online && engine.policy.hold_on_gap;
+        const bool holding=hold_session && engine.policy.phase==MOTION_ACTIVE && playout.paused;
+        const unsigned pauses=playout.pauses;
+        const bool latched=engine.fault_latched;
+        const unsigned fault_register=latched ? engine.monitor_address : 0;
+        const unsigned fault_id=latched ? engine.monitor_id : 0;
+        const int fault_value=latched ? engine.monitor_value : 0;
+#endif
         const motion_failure_t failure_snapshot = motion_failure;
 #if STICK_LAN
         const bool off = motion_off_confirmed(&engine, bound_link, current_link());
@@ -787,6 +800,13 @@ static esp_err_t handle(httpd_req_t *req)
         snprintf(reply, sizeof(reply), "{\"usb_connected\":%s,\"dxl_tcp_motion\":true,"
                  "\"motion_failure\":%s,"
 #if STICK_LAN_MOTION
+#if STICK_LOCAL_LOOP
+                 "\"motion_protocol\":3,\"local_loop\":%s,\"position_samples\":%u,\"local_steps\":%u,"
+                 "\"queued\":%u,\"delivered\":%u,\"skipped\":%u,\"fault_latched\":%s,"
+                 "\"last_register\":%u,\"fault_motor\":%u,\"fault_value\":%d,"
+                 "\"motion_hold\":true,\"hold_session\":%s,\"motion_paused\":%s,\"motion_pauses\":%u,"
+                 "\"antenna_isolation\":1,\"passive_antennas\":%u,"
+#endif
                  "\"motion_late_reads\":%u,\"motion_late_goals\":%u,\"motion_arm_pending\":%s,"
 #endif
                  "\"read_only\":false,\"wiggle_once\":false,\"left_sweep\":false,"
@@ -826,6 +846,10 @@ static esp_err_t handle(httpd_req_t *req)
 #if STICK_DXL_MOTION_RELAY
                  boolean(ready), failure,
 #if STICK_LAN_MOTION
+#if STICK_LOCAL_LOOP
+                 boolean(local_loop), samples, steps, queued, delivered, skipped, boolean(latched),
+                 fault_register, fault_id, fault_value, boolean(hold_session), boolean(holding), pauses, passive,
+#endif
                  atomic_load(&motion_late_reads), atomic_load(&motion_late_goals),
                  boolean(phase == MOTION_PRESSING || phase == MOTION_PRELOADING || phase == MOTION_ENABLING),
 #endif
