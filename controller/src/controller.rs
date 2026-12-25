@@ -10,6 +10,7 @@ pub struct ReachyMiniMotorController {
     all_ids: [u8; 9],
     motion_relay: bool,
     motion_torque_enabled: bool,
+    pub(crate) hold_on_gap: bool,
     passive: [bool; 2],
     feedback_slots: Option<crate::tcp_serial::PassiveSlots>,
 }
@@ -20,11 +21,11 @@ const BODY_ROTATION_ID: u8 = 10;
 
 // Keep measured feedback unchanged. Only the command slots are neutral.
 // Firmware must independently observe the boundary and omit those IDs.
-fn passive_preload(position: &mut [Vec<u8>]) -> [bool; 2] {
+fn passive_preload(position: &mut [Vec<u8>], jitter: bool) -> [bool; 2] {
     let mut mask = [false; 2];
     for (slot, disabled) in position[7..9].iter_mut().zip(&mut mask) {
         let raw = i32::from_le_bytes(slot.as_slice().try_into().unwrap());
-        if matches!(raw, -1 | 0 | 4095 | 4096) {
+        if matches!(raw, -1 | 0 | 4095 | 4096) || (jitter && matches!(raw, 1 | 4094)) {
             *disabled = true;
             slot.copy_from_slice(&2048i32.to_le_bytes());
         }
@@ -62,14 +63,23 @@ where
 
 impl ReachyMiniMotorController {
     pub fn new(serialport: &str) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::with_stop(serialport, None)
+    }
+
+    pub(crate) fn with_stop(serialport: &str, stop: Option<std::sync::Arc<std::sync::Mutex<bool>>>)
+        -> Result<Self, Box<dyn std::error::Error>>
+    {
         let dph_v2 = rustypot::DynamixelProtocolHandler::v2();
 
         let mut feedback_slots = None;
+        let mut hold_on_gap = false;
         let serial_port: Box<dyn serialport::SerialPort> = if is_relay(serialport) {
             let token = std::env::var("STICKS3_SERIAL_TOKEN")
                 .map_err(|_| "STICKS3_SERIAL_TOKEN is required")?;
-            let port = TcpSerial::connect(serialport, &token)?;
+            let mut port = TcpSerial::connect(serialport, &token)?;
+            port.stop_signal = stop;
             feedback_slots = port.passive_slots();
+            hold_on_gap = port.holds_on_gap();
             Box::new(port)
         } else {
             serialport::new(serialport, 1_000_000)
@@ -94,6 +104,7 @@ impl ReachyMiniMotorController {
             all_ids,
             motion_relay: is_motion_relay(serialport),
             motion_torque_enabled: false,
+            hold_on_gap,
             passive: [false; 2],
             feedback_slots,
         })
@@ -360,9 +371,10 @@ impl ReachyMiniMotorController {
         })?;
         if stopped() { return Err("controller stopped before preload".into()); }
         if std::env::var("STICKS3_ANTENNA_ISOLATION").as_deref() == Ok("1") {
-            self.passive = passive_preload(&mut position);
+            let jitter = std::env::var("STICKS3_ANTENNA_JITTER").as_deref() == Ok("1");
+            self.passive = passive_preload(&mut position, jitter);
             let slots = self.feedback_slots.as_ref().ok_or("missing local feedback channel")?;
-            *slots.lock().map_err(|_| "passive slots unavailable")? = self.passive;
+            slots.replace(self.passive);
         }
         self.dph_v2.sync_write(bus, &self.all_ids, 116, &position)?;
         if stopped() { return Err("controller stopped before torque enable".into()); }
@@ -571,10 +583,13 @@ mod preload_stability_tests {
 
     #[test]
     fn passive_slots_are_antenna_only() {
-        for tick in [-1i32, 0, 4095, 4096] {
+        for tick in [-1i32, 0, 1, 4094, 4095, 4096] {
             let mut raw = vec![tick.to_le_bytes().to_vec(); 9];
             raw[8] = 4078i32.to_le_bytes().to_vec();
-            assert_eq!(super::passive_preload(&mut raw), [true, false]);
+            if matches!(tick, 1 | 4094) {
+                assert_eq!(super::passive_preload(&mut raw, false), [false, false]);
+            }
+            assert_eq!(super::passive_preload(&mut raw, true), [true, false]);
             assert_eq!(raw[0], tick.to_le_bytes());
             assert_eq!(raw[7], 2048i32.to_le_bytes());
             assert_eq!(raw[8], 4078i32.to_le_bytes());

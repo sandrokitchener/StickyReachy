@@ -1,4 +1,4 @@
-import PairStick from './PairStick';
+import PairStick, { type PairAction } from './PairStick';
 import { STICKY_PORT, STICKY_URL } from '../../config/stickyPort';
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
@@ -57,7 +57,7 @@ export default function StickyReachySetup({
   connectExternal,
   disabled,
 }: Props) {
-  const [pairing, setPairing] = useState(false);
+  const [pairing, setPairing] = useState<PairAction | null>(null);
   const [open, setOpen] = useState(false);
   const [checking, setChecking] = useState(false);
   const [status, setStatus] = useState<StickyStatus | null>(null);
@@ -90,7 +90,7 @@ export default function StickyReachySetup({
       setService(state);
       if (!launchHandled && !state.configured && state.supported) {
         launchHandled = true;
-        setPairing(true);
+        setPairing('install');
       }
     };
     void refresh();
@@ -231,7 +231,7 @@ export default function StickyReachySetup({
           if (attempt.signal.aborted) return;
           if (await connectExternal()) {
             setOpen(false);
-            setPairing(false);
+            setPairing(null);
           } else {
             setMessage('The Stick is online but controls could not open. Retry the connection.');
           }
@@ -276,13 +276,13 @@ export default function StickyReachySetup({
     <>
       {pairing && (
         <PairStick
-          configured={!!service?.configured}
+          action={pairing}
           starting={starting}
           phase={service?.phase}
           runError={message}
           close={() => {
             startup.current?.abort();
-            setPairing(false);
+            setPairing(null);
             setOpen(false);
           }}
           connect={() => void startService()}
@@ -299,7 +299,7 @@ export default function StickyReachySetup({
         {waiting && <LinearProgress />}
         {service?.supported && !waiting && (
           <Button variant="contained" onClick={() => {
-            if (!service.configured) setPairing(true);
+            if (!service.configured) setPairing('install');
             else if (service.running) void connect();
             else void startService();
           }} disabled={checking}>
@@ -331,10 +331,20 @@ export default function StickyReachySetup({
                 After setup, the controls open automatically. Click Enable motors when Reachy has room to move.
               </li>
             </Box>
-            {service?.supported && !service.running && !starting && (
-              <Button variant="contained" onClick={() => setPairing(true)}>
-                {service.configured ? 'Update paired Stick Wi-Fi' : 'Set up a new StickS3'}
-              </Button>
+            {service?.supported && !service.running && !service.stopping && !starting && (
+              <>
+                <Button
+                  variant="contained"
+                  onClick={() => setPairing(service.configured ? 'reconfigure' : 'install')}
+                >
+                  {service.configured ? 'Update paired Stick Wi-Fi' : 'Set up a new StickS3'}
+                </Button>
+                {service.configured && (
+                  <Button variant="outlined" onClick={() => setPairing('firmware')}>
+                    Update Stick firmware
+                  </Button>
+                )}
+              </>
             )}
             {service?.supported && service.configured && (
               <Box sx={{ display: 'flex', gap: 1, alignItems: 'center' }}>

@@ -1,5 +1,6 @@
-"""First-use setup for an explicitly selected StickS3. Requires esptool 4.9.0."""
+"""USB setup and updates for an explicitly selected StickS3. Requires esptool 4.9.0."""
 import contextlib
+import hashlib
 import io
 import ipaddress
 import json
@@ -105,13 +106,37 @@ def save(path, profile):
         os.fsync(out.fileno())
 
 
-def program(tool, rom, folder, data, wifi, files, update):
+def update_firmware(tool, rom, profile, files):
+    # The 0.9.36 and current paired builds share the same factory partition.
+    # Confirm the installed table before treating any flash bytes as pairing data.
+    _, (table_offset, _, table), app = files
+    offset, _, image = app
+    factory = struct.pack("<HBBII16sI", 0x50AA, 0, 0, 0x10000, CONFIG - 0x10000, b"factory", 0)
+    if (table_offset != 0x8000 or len(table) != 0xC00 or table[64:96] != factory
+            or offset != 0x10000 or len(image) > CONFIG - offset
+            or image[32:36] != struct.pack("<I", 0xABCD5432)
+            or not image[80:112].startswith(b"reachy_sticks3\0") or MAGIC not in image
+            or image[23] != 1 or hashlib.sha256(image[:-32]).digest() != image[-32:]):
+        raise SetupError("Invalid paired firmware bundle. Reinstall Sticky Reachy.")
+    chip = rom.run_stub()
+    if chip.read_flash(table_offset, len(table)) != table:
+        raise SetupError("The StickS3 partition layout does not match this standalone firmware.")
+    old = chip.read_flash(CONFIG, 304)
+    # Rebuild the exact record from its original Wi-Fi bytes and saved keys.
+    # Comparing all 304 bytes checks magic, every key and CRC without exposing Wi-Fi.
+    if len(old) != 304 or old != partition((old[8:41], old[41:105]), profile):
+        raise SetupError("The StickS3 pairing is damaged or differs from this PC's saved keys.")
+    flash(tool, chip, [app])
+
+
+def program(tool, rom, folder, data, wifi, files, action):
     if (rom.CHIP_NAME != "ESP32-S3" or rom.secure_download_mode or
             rom.get_secure_boot_enabled() or rom.get_flash_encryption_enabled()):
         raise SetupError("Select a StickS3 without secure boot or flash encryption.")
     mac = bytes(rom.read_mac()).hex(":")
     final = folder / "lan-motion.json"
     pending = folder / "lan-motion.pending"
+    update = action != "install"
     source = final if update else pending
     resume = source.exists()
     if resume:
@@ -123,6 +148,8 @@ def program(tool, rom, folder, data, wifi, files, update):
             raise SetupError("Pair this StickS3 first.")
         profile = dict(mac=mac, interface=data["interface"])
         profile.update({key: secrets.token_hex(32) for key in TOKEN_KEYS})
+    if action == "firmware":
+        return update_firmware(tool, rom, profile, files)
     config = partition(wifi, profile)
     chip = rom.run_stub()
     old = chip.read_flash(CONFIG, 304)
@@ -151,17 +178,22 @@ def program(tool, rom, folder, data, wifi, files, update):
 def run(action, data):
     if action == "list":
         return options()
-    if action not in ("install", "reconfigure"):
+    if action not in ("install", "reconfigure", "firmware"):
         raise SetupError("Unknown setup action.")
-    update = action == "reconfigure"
+    update = action != "install"
     folder = Path(os.environ["LOCALAPPDATA"]) / "Sticky Reachy Standalone"
     if (folder / "lan-motion.json").exists() != update:
         raise SetupError("Pair this StickS3 first." if update else "A Sticky Reachy profile already exists.")
-    wifi = credentials(data)
-    available = options()
-    if data.get("port") not in available["ports"] or data.get("interface") not in available["interfaces"]:
-        raise SetupError("Refresh and select the StickS3 USB port and your local network.")
-    files = [] if update else images()
+    if action == "firmware":
+        if set(data) != {"port"} or data["port"] not in options()["ports"]:
+            raise SetupError("Refresh and select the paired StickS3 USB port.")
+        wifi = None
+    else:
+        wifi = credentials(data)
+        available = options()
+        if data.get("port") not in available["ports"] or data.get("interface") not in available["interfaces"]:
+            raise SetupError("Refresh and select the StickS3 USB port and your local network.")
+    files = [] if action == "reconfigure" else images()
     folder.mkdir(parents=True, exist_ok=True)
     import esptool
     try:
@@ -169,7 +201,7 @@ def run(action, data):
     except Exception:
         raise SetupError("Put the StickS3 in USB download mode and try again.") from None
     try:
-        program(esptool, rom, folder, data, wifi, files, update)
+        program(esptool, rom, folder, data, wifi, files, action)
     finally:
         rom._port.close()
     return {}

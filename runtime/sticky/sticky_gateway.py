@@ -7,6 +7,7 @@ import time
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
+from starlette.websockets import WebSocket
 
 
 CONTROL = '/api/sticky/control'
@@ -105,7 +106,7 @@ class StickyGateway:
     """ASGI gate for a single local desktop session."""
 
     def __init__(self, app, desktop_port, *, ready, moving, managed, origin_regex,
-                 transport='simulation', motion_state=None, move_running=None, confirm_idle=None):
+                 transport='simulation', motion_state=None, move_running=None, confirm_idle=None, camera=None):
         if not 1 <= desktop_port <= 65535:
             raise ValueError('Invalid desktop port')
         self.app = app
@@ -118,14 +119,21 @@ class StickyGateway:
         self.motion_state = motion_state
         self.move_running = move_running
         self.confirm_idle = confirm_idle
+        self.camera = camera
+        self.camera_revoked = None
         self.owner = None
         self.writers = 0
         self.sdk_busy_until = 0.0
         self.revoked = asyncio.Event()
 
+    def stop_camera(self):
+        if self.camera_revoked is not None:
+            self.camera_revoked.set()
+
     def invalidate(self):
         """Revoke every client after a physical link failure. No automatic reclaim."""
         self.owner = None
+        self.stop_camera()
         self.sdk_busy_until = 0.0
         self.revoked.set()
         self.revoked = asyncio.Event()
@@ -155,6 +163,8 @@ class StickyGateway:
                     or self.moving() or self.managed()):
                 return 'Disable motors and wait for the Stick to be idle'
         self.owner = owner
+        if owner is None:
+            self.stop_camera()
         self.revoked.set()
         self.revoked = asyncio.Event()
         return None
@@ -179,6 +189,19 @@ class StickyGateway:
             for name, value in scope['headers']
         ):
             return await reply({'detail': 'Invalid Sticky listener or origin'}, 403)
+        if ws and path == '/api/sticky/camera':
+            # Allow a preview before enabling, without acquiring motor control.
+            # Only the installed webview may subscribe, never an app SDK socket.
+            origins = [v for k, v in scope['headers'] if k.lower() == b'origin']
+            if (len(origins) != 1 or origins[0] not in DESKTOP_ORIGINS or not self.camera
+                    or self.camera_revoked is not None or self.owner not in (None, client)
+                    or not self.ready() or self.managed()):
+                return await reply({'detail': 'Preview unavailable'}, 403)
+            self.camera_revoked = asyncio.Event()
+            try:
+                return await self.camera(WebSocket(scope, receive, send), self.camera_revoked)
+            finally:
+                self.camera_revoked = None
         if method == 'GET' and path == STATUS:
             data = {'protocol': 'sticky-reachy-v1', 'transport': self.transport,
                     'mode': 'interactive', 'connected': self.ready(), 'media': False}
@@ -215,6 +238,8 @@ class StickyGateway:
                     or self.writers or (self.move_running and self.move_running())
                     or time.monotonic() < self.sdk_busy_until):
                 return await reply({'detail': 'Enable motors and finish the current move first'}, 409)
+            if APP_START.fullmatch(path):
+                self.stop_camera()
             return await self.app(scope, receive, send)
         posts = PHYSICAL_POST_PATHS if self.transport == 'sticks3' else POST_PATHS
         if not ((ws and path in CONTROL_WS) or

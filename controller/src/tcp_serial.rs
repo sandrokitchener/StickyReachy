@@ -3,7 +3,7 @@ use serialport::{ClearBuffer, DataBits, FlowControl, Parity, SerialPort, StopBit
 use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU8, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -69,11 +69,12 @@ fn torque_state(frame: &[u8]) -> Option<TorqueState> {
 }
 
 // Match Pollen's calibrated limits in ID order.
-fn valid_goal(frame: &[u8]) -> bool {
-    const LIMITS: [(u16, u16); 9] = [
+const LIMITS: [(u16, u16); 9] = [
         (0, 4095), (1502, 2958), (1138, 2844), (1502, 2958), (1138, 2594),
         (1252, 2958), (1138, 2594), (0, 4095), (0, 4095),
-    ];
+];
+
+fn valid_goal(frame: &[u8]) -> bool {
     let first = match frame.len() {
         19 | 59 => 10,
         44 => 11,
@@ -89,6 +90,57 @@ fn valid_goal(frame: &[u8]) -> bool {
         row[0] == id as u8 && row[3..] == [0, 0]
             && (lo..=hi).contains(&u16::from_le_bytes([row[1], row[2]]))
     })
+}
+
+// A full raw torque-off sample can describe a tucked neck. Only the Stick
+// can accept it, after matching its own position and existing goal registers.
+fn sleep_sample(frame: &[u8]) -> Option<[u16; 6]> {
+    // Do not try to identify a pose from the host's earlier encoder read.
+    // Only bound the extra travel observed at rest. The Stick checks the
+    // whole pose and the stored goals against its own fresh readings.
+    if frame.len()!=MAX_COMMAND || frame[..12]!=[255,255,253,0,254,52,0,131,116,0,4,0]
+        || !valid_crc(frame) { return None; }
+    let mut held = [0;6];
+    for (i, row) in frame[12..57].chunks_exact(5).enumerate() {
+        let tick = u16::from_le_bytes([row[1],row[2]]);
+        if row[0]!=10+i as u8 || row[3..]!=[0,0] || tick>4095 { return None; }
+        if (1..=6).contains(&i) {
+            let (lo,hi) = LIMITS[i];
+            if !(lo..=hi).contains(&tick) && !matches!((i, tick),
+                (1, 1405..=1501) | (2, 2845..=2872) | (5, 1241..=1251) | (6, 2595..=2703))
+            { return None; }
+            held[i-1]=tick;
+        }
+    }
+    Some(held)
+}
+
+// While waking, an edge value tells the Stick to keep the already matched
+// goal. Only an inward, in-range target releases that joint. Never convert
+// another out-of-range command or edit a malformed frame.
+fn held_goal(frame: &[u8], held: &[u16;6]) -> Option<[u8; MAX_COMMAND]> {
+    if *held==[0;6] || frame.len()!=MAX_COMMAND || !valid_crc(frame) { return None; }
+    let mut packet: [u8; MAX_COMMAND] = frame.try_into().ok()?;
+    // Pollen's radians-to-ticks conversion truncates. Keep the exact neck
+    // sample while the entire neck still requests that same pose.
+    let stationary = held.iter().enumerate().all(|(j,&start)| {
+        let k=18+5*j;
+        let tick=i32::from_le_bytes(packet[k..k+4].try_into().unwrap());
+        start!=0 && (tick==i32::from(start) || tick==i32::from(start)-1)
+    });
+    for (j,&start) in held.iter().enumerate() {
+        if start==0 { continue; }
+        let k=18+5*j;
+        let tick=i32::from_le_bytes(packet[k..k+4].try_into().ok()?);
+        let (lo,hi)=LIMITS[j+1];
+        if tick < i32::from(lo.min(start))-1 || tick > i32::from(hi.max(start))+1 { return None; }
+        if stationary || (start<lo && tick<i32::from(lo)) || (start>hi && tick>i32::from(hi)) {
+            packet[k..k+4].copy_from_slice(&i32::from(start.clamp(lo,hi)).to_le_bytes());
+        }
+    }
+    let crc=packet_crc(&packet);
+    packet[57..].copy_from_slice(&crc);
+    valid_goal(&packet).then_some(packet)
 }
 
 fn stale_read_eligible(frame: &[u8]) -> bool {
@@ -119,7 +171,20 @@ const RECEIPT: usize = 9 + POSITIONS + 32;
 const MAX_PENDING: usize = 32;
 const MAX_SAMPLE_MS: i32 = 125; // leave 25 ms for challenge mapping uncertainty
 
-pub(crate) type PassiveSlots = std::sync::Arc<std::sync::Mutex<[bool; 2]>>;
+// One socket can carry several independently armed cycles. Publish both
+// antenna flags together before preload, after the previous receipts drain.
+#[derive(Clone, Default)]
+pub(crate) struct PassiveSlots(Arc<AtomicU8>);
+
+impl PassiveSlots {
+    pub(crate) fn replace(&self, mask: [bool; 2]) {
+        self.0.store(u8::from(mask[0]) | (u8::from(mask[1]) << 1), Ordering::Release);
+    }
+
+    fn contains(&self, i: usize) -> bool {
+        (7..=8).contains(&i) && self.0.load(Ordering::Acquire) & (1 << (i - 7)) != 0
+    }
+}
 
 struct LocalLoop {
     passive: PassiveSlots,
@@ -154,7 +219,7 @@ impl LocalLoop {
             // Only a locally isolated antenna can report signed seam ticks.
             // Preserve the actual bytes. Outgoing targets still use valid_goal.
             let tick = i32::from_le_bytes(row[9..13].try_into().unwrap());
-            let passive = i >= 7 && self.passive.lock().map_err(|_| bad())?[i-7];
+            let passive = self.passive.contains(i);
             if row[..8] != [255,255,253,0,10+i as u8,8,0,85]
                 || row[8] & 0x7f != 0 || !valid_crc(row)
                 || !((0..=4095).contains(&tick) || (passive && matches!(tick, -1 | 4096)))
@@ -210,6 +275,7 @@ const HOLD_HELLO: &[u8] = b"STICKY-DXL/4\n";
 const RESUME_HELLO: &[u8] = b"STICKY-DXL/R\n";
 
 struct MotionSession {
+    tucked: [u16;6],
     owner: Option<[u8; 16]>,
     local: Option<LocalLoop>,
     key: hmac::Key,
@@ -240,6 +306,7 @@ impl MotionSession {
         if let Some(id) = owner { authentication.update(&id); }
         stream.write_all(authentication.sign().as_ref())?;
         Ok(Some(Self {
+            tucked: [0;6],
             key,
             nonce: challenge[..16].try_into().unwrap(),
             owner: owner.or_else(|| hold.then(|| challenge[..16].try_into().unwrap())),
@@ -291,12 +358,17 @@ impl MotionSession {
         frame: &[u8],
         timeout: Duration,
     ) -> io::Result<usize> {
+        let sleep = if self.owner.is_some() && self.torque!=TorqueState::Active &&
+            frame.len()==MAX_COMMAND && !valid_goal(frame) &&
+            std::env::var("STICKS3_SLEEP_HOLD").as_deref()==Ok("1") {
+            sleep_sample(frame)
+        } else { None };
         // rustypot emits exactly one DYNAMIXEL packet per write_all call.
         let prepare = frame == APP_ENABLE;
         if !prepare && (!(10..=MAX_COMMAND).contains(&frame.len())
             || !frame.starts_with(&[0xff, 0xff, 0xfd, 0x00])
             || usize::from(u16::from_le_bytes([frame[5], frame[6]])) + 7 != frame.len()
-            || (frame.len() > 44 && !valid_goal(frame)))
+            || (frame.len() > 44 && !valid_goal(frame) && sleep.is_none()))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -398,10 +470,19 @@ impl MotionSession {
                 stream.read_exact(&mut acknowledgement)?;
                 match acknowledgement[0] {
                     0x06 => {
+                        if let Some(held) = sleep { self.tucked = held; }
                         if torque_change {
                             self.torque = torque_state(frame).ok_or_else(|| {
                                 io::Error::new(io::ErrorKind::InvalidData, "invalid torque acknowledgement")
                             })?;
+                            if self.torque == TorqueState::Disabled {
+                                self.tucked = [0; 6];
+                                if let Some(local) = &mut self.local {
+                                    local.passive.replace([false; 2]);
+                                    local.sampled = None;
+                                    local.offset = POSITIONS;
+                                }
+                            }
                         }
                         return Ok(frame.len());
                     },
@@ -428,8 +509,13 @@ pub struct TcpSerial {
     name: String,
     motion: Option<MotionSession>,
     reported_failure: AtomicBool,
+    pub(crate) stop_signal: Option<Arc<Mutex<bool>>>,
 }
 impl TcpSerial {
+    pub(crate) fn holds_on_gap(&self) -> bool {
+        self.motion.as_ref().is_some_and(|m| m.owner.is_some())
+    }
+
     pub(crate) fn passive_slots(&self) -> Option<PassiveSlots> {
         self.motion.as_ref()?.local.as_ref().map(|local| local.passive.clone())
     }
@@ -511,6 +597,7 @@ impl TcpSerial {
             name: locator.to_string(),
             motion,
             reported_failure: AtomicBool::new(false),
+            stop_signal: None,
         })
     }
 
@@ -530,6 +617,7 @@ impl TcpSerial {
         stream.read_exact(&mut ack)?;
         if &ack != b"OK\n" { return Err(io::ErrorKind::PermissionDenied.into()); }
         session.local.as_mut().unwrap().passive = prior.local.as_ref().unwrap().passive.clone();
+        session.tucked = prior.tucked;
         session.torque = TorqueState::Active;
         session.refresh(&mut stream, poll)?;
         stream.set_read_timeout(Some(self.timeout))?;
@@ -575,6 +663,27 @@ impl Write for TcpSerial {
             return Ok(0);
         }
         if let Some(motion) = &mut self.motion {
+            let adjusted = if motion.torque==TorqueState::Active && motion.tucked!=[0;6] {
+                // Retire each exception on authenticated in-range feedback.
+                if let Some(local)=motion.local.as_ref().filter(|q| q.sampled.is_some()) {
+                    for (j,start) in motion.tucked.iter_mut().enumerate() {
+                        let (lo,hi)=LIMITS[j+1];
+                        let k=15*(j+1)+9;
+                        let tick=i32::from_le_bytes(local.sample[k..k+4].try_into().unwrap());
+                        // The edge alone can be a single encoder tick of noise.
+                        let inside = if *start < lo { tick > i32::from(lo) } else { tick < i32::from(hi) };
+                        if !(lo..=hi).contains(start) && inside && (i32::from(lo)..=i32::from(hi)).contains(&tick) {
+                            *start=0;
+                        }
+                    }
+                    if motion.tucked.iter().enumerate().all(|(j,&v)|
+                        v==0 || (LIMITS[j+1].0..=LIMITS[j+1].1).contains(&v)) {
+                        motion.tucked=[0;6];
+                    }
+                }
+                held_goal(buf,&motion.tucked)
+            } else { None };
+            let buf = adjusted.as_ref().map_or(buf, |packet| packet.as_slice());
             let mut result = motion.write_command(&mut self.stream, buf, self.timeout);
             let poll = buf.len()==23 && buf[7..12]==[0x82,132,0,4,0] &&
                 buf[12..21]==[10,11,12,13,14,15,16,17,18] && valid_crc(buf);
@@ -584,6 +693,11 @@ impl Write for TcpSerial {
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock |
                     io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe)) {
                 loop {
+                    // Closing the controller must also end a reconnect loop.
+                    // The caller cannot join this thread while the LAN is down.
+                    if self.stop_signal.as_ref().is_some_and(|stop| *stop.lock().unwrap()) {
+                        break;
+                    }
                     result = self.resume(poll).map(|_| buf.len());
                     match &result {
                         Err(err) if matches!(err.kind(), io::ErrorKind::TimedOut |
@@ -1023,6 +1137,37 @@ mod tests {
         frame
     }
 
+    #[test]
+    fn sleep_sample_is_not_an_active_goal() {
+        let mut frame=goal(&[10,11,12,13,14,15,16,17,18],2048);
+        for (j,raw) in [1499i32,2794,1776,2339,1247,2702].iter().enumerate() {
+            frame[18+j*5..22+j*5].copy_from_slice(&raw.to_le_bytes());
+        }
+        let sum=packet_crc(&frame);
+        frame[57..].copy_from_slice(&sum);
+        assert!(!valid_goal(&frame));
+        let held=sleep_sample(&frame).unwrap();
+        assert_eq!(held,[1499,2794,1776,2339,1247,2702]);
+        let hold=held_goal(&frame,&held).unwrap();
+        assert!(valid_goal(&hold));
+        assert_eq!(&hold[43..47],&2594i32.to_le_bytes());
+        assert!(held_goal(&frame,&[0;6]).is_none());
+        // A neck joint already back inside its calibrated range need not
+        // match the original tucked sample while another is still outside.
+        frame[18..22].copy_from_slice(&1512i32.to_le_bytes());
+        frame[23..27].copy_from_slice(&2780i32.to_le_bytes());
+        let sum=packet_crc(&frame);
+        frame[57..].copy_from_slice(&sum);
+        let settling = sleep_sample(&frame).unwrap();
+        assert!(valid_goal(&held_goal(&frame,&settling).unwrap()));
+        frame[43..47].copy_from_slice(&2800i32.to_le_bytes());
+        assert!(sleep_sample(&frame).is_none());
+        let sum=packet_crc(&frame);
+        frame[57..].copy_from_slice(&sum);
+        assert!(sleep_sample(&frame).is_none());
+        assert!(held_goal(&frame,&held).is_none());
+    }
+
     fn snapshot(seq: u32, tick: u32, token: &str) -> [u8; RECEIPT] {
         let mut packet = [0; RECEIPT];
         packet[0] = 6;
@@ -1060,7 +1205,9 @@ mod tests {
             tag.update(&packet[..RECEIPT-32]);
             packet[RECEIPT-32..].copy_from_slice(tag.sign().as_ref());
             assert!(local.accept(&packet, &[0xa3;16], &key).is_err());
-            *local.passive.lock().unwrap() = [true,false];
+            local.passive.replace([false,true]);
+            local.passive.replace([true,false]);
+            assert!(!local.passive.contains(8));
             assert_eq!(local.accept(&packet, &[0xa3;16], &key).is_ok(), ok);
             if ok { assert_eq!(local.sample[..], packet[9..9+POSITIONS]); }
         }
@@ -1140,6 +1287,10 @@ mod tests {
         port.write_all(&goal(&ids,2049)).unwrap();
         port.write_all(&goal(&ids,2050)).unwrap();
         peer.join().unwrap();
+        // After deliberate close, an unreachable peer must not cause another resume.
+        port.stop_signal = Some(Arc::new(Mutex::new(true)));
+        port.stream.shutdown(Shutdown::Both).ok();
+        assert!(port.write_all(&goal(&ids,2051)).is_err());
     }
 
     #[test]

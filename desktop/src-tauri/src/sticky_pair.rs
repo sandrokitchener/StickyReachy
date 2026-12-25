@@ -33,7 +33,9 @@ pub async fn sticky_pair(
         use tauri::{path::BaseDirectory, Manager};
         use tauri_plugin_shell::{process::CommandEvent, ShellExt};
 
-        if !matches!(action.as_str(), "list" | "install" | "reconfigure") || !settings.is_object() {
+        if !matches!(action.as_str(), "list" | "install" | "reconfigure" | "firmware")
+            || !settings.is_object()
+        {
             return Err("Invalid Stick pairing request.".into());
         }
         if action != "list" {
@@ -44,11 +46,11 @@ pub async fn sticky_pair(
             if action == "install" && configured {
                 return Err("A Stick profile already exists on this PC.".into());
             }
-            if action == "reconfigure" && !configured {
-                return Err("Pair a Stick before updating its Wi-Fi.".into());
+            if action != "install" && !configured {
+                return Err("Pair a Stick before updating it.".into());
             }
             if crate::sticky_service::protects_daemon_port() {
-                return Err("Stop the Stick service before pairing or updating Wi-Fi.".into());
+                return Err("Stop the Stick service before pairing or updating the Stick.".into());
             }
         }
 

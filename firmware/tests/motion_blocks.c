@@ -38,6 +38,7 @@ static int transact(void *ctx, const uint8_t *p, size_t n, uint8_t *out, size_t 
         for (unsigned i = 12; i < n-2; i += width+1) {
             unsigned id=p[i];
             assert(id >= 10 && id <= 18);
+            if (addr==116) assert(motion_in_range(id-10,engine_i32(p+i+1)));
             if (addr==64 && id==missed_torque && p[i+1]) continue;
             if (!(addr == 98 && lose_watchdog_write))
                 memcpy(regs[id-10]+addr,p+i+1,width);

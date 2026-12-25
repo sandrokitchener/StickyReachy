@@ -22,7 +22,7 @@ typedef struct {
     unsigned monitor;
     uint8_t monitor_address, monitor_id;
     int32_t monitor_value;
-    bool fault_latched;
+    bool fault_latched, cleanup_pending;
     uint32_t monitored_ms;
 #if STICK_LAN_MOTION
     uint32_t retry_issued, forward_issued;
@@ -41,6 +41,9 @@ static bool engine_mismatch(motion_engine_t *e, unsigned i, int32_t value)
 }
 
 static int32_t engine_i32(const uint8_t *p);
+#if STICK_LOCAL_LOOP
+static void engine_pause(motion_engine_t *e);
+#endif
 
 static void engine_crc(uint8_t *p, size_t n)
 {
@@ -85,8 +88,27 @@ static bool engine_block(motion_engine_t *e, uint8_t address, uint8_t width, eng
     if (q && q->local && address==132 && width==4 &&
         (e->policy.phase==MOTION_ACTIVE || e->policy.phase==MOTION_ENABLING)) {
         if (at!=sizeof(q->feedback)) return false;
-        for (unsigned i=0;i<RELAY_IDS;++i)
-            if (!motion_observed(&e->policy,i,engine_i32(rows[i]))) return engine_mismatch(e,i,engine_i32(rows[i]));
+        bool recheck=false;
+        for (unsigned i=0;i<RELAY_IDS;++i) {
+            int32_t pos=engine_i32(rows[i]);
+            if (!motion_observed(&e->policy,i,pos)) {
+                // A single encoder tick outside a neck limit freezes the
+                // queue until the next local sample. Never use it as a goal.
+                if (e->policy.phase!=MOTION_ACTIVE || !e->policy.hold_on_gap ||
+                    q->recheck_edge || i<1 || i>6 || motion_tucked(&e->policy,i) ||
+                    (pos!=motion_limits[i][0]-1 && pos!=motion_limits[i][1]+1))
+                    return engine_mismatch(e,i,pos);
+                recheck=true;
+            }
+            if (e->policy.phase==MOTION_ACTIVE && motion_tucked(&e->policy,i) && motion_in_range(i,pos)) {
+                if (pos==motion_sleep_edge(&e->policy,i))
+                    e->policy.at_edge |= 1u<<i;
+                else
+                    e->policy.tucked &= ~(1u<<i);
+            }
+        }
+        q->recheck_edge=recheck;
+        if (recheck) engine_pause(e);
         memcpy(q->feedback,train,at);
         q->sampled_ms=engine_now(e);
         q->sampled=true;
@@ -207,12 +229,13 @@ static bool engine_feedback(motion_engine_t *e, motion_feedback_t *f)
 // A fault before the first requested write must not cause any write.
 // Once enable was attempted, never infer torque state from an ACK. If off
 // cannot be proved, hold STOPPING and suppress all further bus traffic.
-static bool engine_finish(motion_engine_t *e, bool requested)
+static bool engine_finish(motion_engine_t *e, bool requested, bool physical_stop)
 {
 #if STICK_LOCAL_LOOP
     if (e->playout) {
         e->playout->count = 0;
         e->playout->sampled = e->playout->have_origin = false;
+        e->playout->paused = e->playout->blending = e->playout->recheck_edge = false;
     }
 #endif
     if (!e->online) return false;
@@ -222,7 +245,7 @@ static bool engine_finish(motion_engine_t *e, bool requested)
     }
     motion_stop(&e->policy);
     e->online = false;
-    if (!e->enabled_attempted && !e->pwm_changed && !e->watchdog_changed) {
+    if (!e->enabled_attempted && !e->pwm_changed && !e->watchdog_changed && !e->cleanup_pending) {
         e->policy.phase = MOTION_IDLE;
         return true;
     }
@@ -243,6 +266,8 @@ static bool engine_finish(motion_engine_t *e, bool requested)
         e->fault_latched=true;
         if (!engine_local_write(e, 64, 0, NULL)) return false;
     }
+    e->cleanup_pending=true;
+    e->off_verified=false;
     if (!engine_expect(e, 64, 1, 0)) return false;
     e->off_verified = true;
     e->enabled_attempted = false;
@@ -250,33 +275,49 @@ static bool engine_finish(motion_engine_t *e, bool requested)
     if (!engine_expect(e, 10, 2, 0x0300) || !engine_telemetry(e, 70) ||
         !engine_telemetry(e, 144)) return false;
     if (e->watchdog_changed) {
-        // Never write zero over a tripped (255) or unknown watchdog.
-        if (!engine_expect(e, 64, 1, 0) || !engine_expect(e, 98, 1, 15) ||
+        // Only the physical stop can clear a tripped watchdog on this USB
+        // generation, after fresh torque, mode and health checks. A previous
+        // restore may have succeeded even if its readback was lost.
+        int32_t watchdog[9];
+        if (!engine_read(e,98,1,watchdog)) return false;
+        for (unsigned i=0;i<9;++i)
+            if (watchdog[i]!=15 && !(physical_stop && (watchdog[i]==255 || watchdog[i]==0)))
+                return engine_mismatch(e,i,watchdog[i]);
+        if (!engine_expect(e, 64, 1, 0) ||
             !engine_local_write(e, 98, 0, NULL) || !engine_expect(e, 98, 1, 0)) return false;
         e->watchdog_changed = false;
     }
     if (e->pwm_changed) {
-        if (!engine_pwm(e, e->cap) || !engine_expect(e, 64, 1, 0) ||
+        if (physical_stop) {
+            int32_t pwm[9];
+            if (!engine_read(e,100,2,pwm)) return false;
+            for (unsigned i=0;i<9;++i)
+                if (pwm[i]!=e->cap[i] && pwm[i]!=e->saved_pwm[i])
+                    return engine_mismatch(e,i,pwm[i]);
+        } else if (!engine_pwm(e,e->cap)) return false;
+        if (!engine_expect(e, 64, 1, 0) ||
             !engine_local_write(e, 100, 0, e->saved_pwm) || !engine_pwm(e, e->saved_pwm)) return false;
         e->pwm_changed = false;
     }
     e->off_verified = engine_expect(e, 64, 1, 0);
     motion_feedback_t off = {.verified = e->off_verified};
-    return motion_confirm_off(&e->policy, &off);
+    if (!motion_confirm_off(&e->policy, &off)) return false;
+    e->cleanup_pending=false;
+    return true;
 }
 
 static bool engine_stop(motion_engine_t *e)
 {
-    return engine_finish(e,false);
+    return engine_finish(e,false,false);
 }
 
 // The physical stop remains available after a fault, even with no TCP
 // worker. The USB adapter still enforces the original device generation.
 static bool engine_emergency_stop(motion_engine_t *e)
 {
-    if (!e->online && !e->fault_latched) return false;
+    if (!e->online && !e->fault_latched && !e->cleanup_pending) return false;
     e->online=true;
-    return engine_finish(e,true);
+    return engine_finish(e,true,true);
 }
 
 static bool engine_open(motion_engine_t *e, uint64_t session, motion_bus_fn bus_fn,
@@ -319,6 +360,10 @@ static bool engine_monitor(motion_engine_t *e)
     default: {
         int32_t pos[9];
         if (!engine_read(e, 132, 4, pos)) return false;
+#if STICK_LOCAL_LOOP
+        // Local feedback was already checked once in engine_block.
+        if (e->playout && e->playout->local) return true;
+#endif
         for (unsigned i = 0; i < 9; ++i)
             if (!motion_observed(&e->policy,i,pos[i])) return engine_mismatch(e,i,pos[i]);
         return true;
@@ -514,7 +559,7 @@ static int engine_forward(motion_engine_t *e, motion_stamp_t stamp, const uint8_
     // The only dispatch path for preload, enable, direct and interpolated
     // targets. Keep actual reads and the independent all-ID stop untouched.
     uint8_t filtered[MOTION_POSE_BYTES];
-    if (e->policy.passive && frame[7]==0x83) {
+    if ((e->policy.passive || e->policy.tucked) && frame[7]==0x83) {
         if (n<16 || n>sizeof filtered || (frame[8]!=64 && frame[8]!=116)) return -1;
         unsigned stride=frame[8]==64 ? 2 : 5;
         if (frame[10]!=stride-1 || (n-14)%stride) return -1;
@@ -522,7 +567,14 @@ static int engine_forward(motion_engine_t *e, motion_stamp_t stamp, const uint8_
         size_t end=12;
         for (size_t k=12;k<n-2;k+=stride) {
             if (frame[k]<10 || frame[k]>18) return -1;
-            if (motion_passive(&e->policy,frame[k]-10)) continue;
+            unsigned i=frame[k]-10;
+            if (motion_passive(&e->policy,i)) continue;
+            if (frame[8]==116) {
+                int32_t tick=engine_i32(frame+k+1);
+                if (motion_tucked(&e->policy,i) &&
+                    (e->policy.phase==MOTION_PRELOADING || tick==motion_sleep_edge(&e->policy,i))) continue;
+                if (!motion_in_range(i,tick)) return -1;
+            }
             memcpy(filtered+end,frame+k,stride);
             end+=stride;
         }
@@ -582,6 +634,7 @@ static bool engine_interpolate(motion_engine_t *e)
 static bool engine_playout(motion_engine_t *e)
 {
     playout_t *q = e->playout;
+    if (q->recheck_edge) return true;
     uint32_t now = engine_now(e);
     unsigned due = 0;
     for (unsigned i=0; i<q->count; ++i) {
@@ -626,8 +679,9 @@ static bool engine_playout(motion_engine_t *e)
                     for (unsigned j=0;j<RELAY_IDS;++j) {
                         if (motion_passive(&e->policy,j)) continue;
                         int32_t raw=engine_i32(q->feedback+15*j+9);
-                        if (!motion_in_range(j,raw)) return false;
-                        q->anchor[j]=(uint16_t)raw;
+                        if (!motion_observed(&e->policy,j,raw)) return false;
+                        q->anchor[j]=motion_tucked(&e->policy,j) ?
+                            motion_sleep_edge(&e->policy,j) : (uint16_t)raw;
                     }
                     q->blend_start=now;
                 }
@@ -700,6 +754,11 @@ static int engine_process(motion_engine_t *e, motion_stamp_t stamp, const uint8_
         e->policy.phase = MOTION_ARMED;
         e->off_verified = false;
         if (!engine_config(e)) goto fail;
+#if STICK_LOCAL_LOOP
+        // Only an authenticated arm on a local hold session can supply
+        // an existing sleep pose, never an active motion command.
+        e->policy.allow_sleep_sample = e->policy.hold_on_gap && e->playout && e->playout->local;
+#endif
         return 0;
     }
 #endif
@@ -723,7 +782,7 @@ static int engine_process(motion_engine_t *e, motion_stamp_t stamp, const uint8_
     // Only initial preload and torque frames need advance classification.
     // motion_decide fully validates every command after any local bus reads.
     write_kind_t kind = (previous == MOTION_ARMED || n == MOTION_TORQUE_BYTES)
-                        ? motion_classify(frame, n).kind : WRITE_INVALID;
+                        ? motion_request(&e->policy,frame, n).kind : WRITE_INVALID;
     if (kind == WRITE_ENABLE)
         e->enable = (enable_check_t){.check = "pre_policy", .issued_ms = stamp.issued_ms};
     bool preload = (previous == MOTION_ARMED || previous == MOTION_PRELOADING) &&
@@ -759,13 +818,16 @@ static int engine_process(motion_engine_t *e, motion_stamp_t stamp, const uint8_
         bool explicit_off = kind == WRITE_DISABLE && previous == MOTION_ACTIVE &&
                             stamp.sequence && stamp.sequence == prior_sequence + 1 &&
                             e->policy.session == stamp.session && e->policy.sequence == stamp.sequence;
-        if (!engine_finish(e,explicit_off) || !explicit_off || !e->off_verified) return -1;
+        if (!engine_finish(e,explicit_off,false) || !explicit_off || !e->off_verified) return -1;
         // Same authenticated socket may keep observing. Consume this arm.
         e->policy.phase = MOTION_WAIT_RELEASE;
         e->policy.since = engine_now(e);
         e->policy.preloaded = 0;
         e->policy.passive = 0;
 #if STICK_LOCAL_LOOP
+        e->policy.allow_sleep_sample = false;
+        e->policy.tucked = 0;
+        e->policy.at_edge = 0;
         if (e->playout) *e->playout = (playout_t){.local=e->playout->local};
 #endif
         e->online = true;
@@ -801,7 +863,8 @@ static int engine_process(motion_engine_t *e, motion_stamp_t stamp, const uint8_
     } else if (decision != MOTION_PRELOAD && decision != MOTION_POSITION) goto fail;
 #if STICK_LOCAL_LOOP
     if (decision == MOTION_POSITION && e->playout) {
-        if ((e->playout->paused || e->playout->blending) && n!=MOTION_POSE_BYTES)
+        if (e->playout->recheck_edge ||
+            ((e->playout->paused || e->playout->blending) && n!=MOTION_POSE_BYTES))
             return MOTION_GOAL_DROPPED;
         if (!playout_push(e->playout, stamp, position_groups, frame, n)) goto fail;
         // Do not make a near-deadline target wait for another supervisor tick.

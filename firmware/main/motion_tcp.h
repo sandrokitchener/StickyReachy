@@ -213,18 +213,20 @@ static int motion_usb(void *ctx, const uint8_t *packet, size_t n, uint8_t *train
 // A stalled reader, partial TCP frame or blocked send cannot renew the lease.
 static void motion_supervisor(void *arg)
 {
+    bool cleanup_pressed=false;
     for (;;) {
         xSemaphoreTake(bus, portMAX_DELAY);
-        if (engine.fault_latched && !gpio_get_level(GPIO_NUM_11)) {
+        bool down = !gpio_get_level(GPIO_NUM_11);
+        if (down && (engine.fault_latched || (engine.cleanup_pending && !cleanup_pressed))) {
             engine_emergency_stop(&engine);
         } else if (engine.online) {
             motion_link_t current = current_link();
-            bool down = !gpio_get_level(GPIO_NUM_11);
             if (!motion_tick(&engine, bound_link, current, down)) {
                 motion_failed(!motion_attached(bound_link, current) ? "link" :
                               down ? "key" : "supervisor", engine.policy.sequence, NULL, 0, -1, 0);
             }
         }
+        cleanup_pressed=down;
         xSemaphoreGive(bus);
         pause_ms(5);
     }

@@ -16,7 +16,7 @@ typedef struct {
     // v3 streams full poses. The previous delivered knot is only an
     // interpolation origin. It can never independently authorize a write.
     bool local, have_origin, sampled;
-    bool paused, blending;
+    bool paused, blending, recheck_edge;
     uint32_t blend_start, pauses;
     uint16_t anchor[RELAY_IDS];
     uint32_t origin_ms, sampled_ms;

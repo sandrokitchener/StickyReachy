@@ -1,5 +1,6 @@
 """Offline tests. No serial, flash, Wi-Fi or user profile access."""
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -56,6 +57,7 @@ class PairTest(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, LOCALAPPDATA=tmp.name))
         self.enterContext(patch.dict(sys.modules, esptool=self.tool))
         self.enterContext(patch.object(pair, "options", return_value=self.options))
+        self.bundle_images = pair.images
         self.enterContext(patch.object(pair, "images", side_effect=lambda: [
             (0, "bootloader.bin", b"boot"), (0x8000, "partitions.bin", b"parts"),
             (0x10000, "firmware.bin", b"app")]))
@@ -71,7 +73,7 @@ class PairTest(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
             pair.main()
         self.assertEqual(err.getvalue(), "")
-        self.assertNotIn(self.payload["password"], out.getvalue())
+        self.assertNotIn(self.payload.get("password", "only-a-test"), out.getvalue())
         return json.loads(out.getvalue())
 
     def test_install(self):
@@ -104,6 +106,85 @@ class PairTest(unittest.TestCase):
         self.assertEqual(list(self.writes), [0x190000])
         self.assertEqual(old[105:300], self.writes[0x190000][105:300])
         self.assertNotEqual(old[41:105], self.writes[0x190000][41:105])
+
+    def prepare_firmware(self):
+        self.assertTrue(self.invoke("install")["ok"])
+        self.before = self.saved.read_bytes()
+        self.payload = dict(port="COM12")
+        self.options["interfaces"] = []  # Updating a paired Stick works offline.
+        self.enterContext(patch.object(pair, "BUNDLE", self.folder))
+        pair.images.side_effect = self.bundle_images
+        table = bytearray(b"\xff" * 0xC00)
+        struct.pack_into("<HBBII16sI", table, 64, 0x50AA, 0, 0, 0x10000, 0x180000, b"factory", 0)
+        struct.pack_into("<HBBII16sI", table, 96, 0x50AA, 1, 0x40, pair.CONFIG, 4096, b"sticky", 0)
+        image = bytearray(512)
+        image[0], image[12], image[23] = 0xE9, 9, 1
+        struct.pack_into("<I", image, 32, 0xABCD5432)
+        image[80:95] = b"reachy_sticks3\0"
+        image[160:168] = pair.MAGIC
+        self.app = bytes(image) + hashlib.sha256(image).digest()
+        (self.folder / "bootloader.bin").write_bytes(image)
+        (self.folder / "partitions.bin").write_bytes(table)
+        (self.folder / "firmware.bin").write_bytes(self.app)
+        self.flash = {pair.CONFIG: self.writes[pair.CONFIG], 0x8000: bytes(table)}
+        self.chip.read_flash.side_effect = lambda offset, size: self.flash[offset][:size]
+        self.writes.clear()
+        self.tool.reset_mock()
+
+    def test_firmware_only_preserves_pairing_and_verifies_app(self):
+        self.prepare_firmware()
+        self.assertEqual(self.invoke("firmware"), {"ok": True})
+        self.assertEqual(self.writes, {0x10000: self.app})
+        self.assertEqual(self.saved.read_bytes(), self.before)
+        self.tool.write_flash.assert_called_once()
+        self.tool.verify_flash.assert_called_once()
+        args = self.tool.verify_flash.call_args.args[1]
+        self.assertFalse(args.erase_all)
+        self.assertEqual([(a, f.read()) for a, f in args.addr_filename], [(0x10000, self.app)])
+        self.chip.watchdog_reset.assert_called_once()
+
+    def test_firmware_requires_matching_mac_keys_crc_and_layout(self):
+        self.assertFalse(self.invoke("firmware")["ok"])
+        self.tool.detect_chip.assert_not_called()
+        self.prepare_firmware()
+        with patch.dict(self.payload, interface="192.168.1.5/24"):
+            self.assertFalse(self.invoke("firmware")["ok"])
+        with patch.dict(self.payload, port="COM1"):
+            self.assertFalse(self.invoke("firmware")["ok"])
+        self.tool.detect_chip.assert_not_called()
+        self.rom.read_mac.return_value = range(1, 7)
+        self.assertFalse(self.invoke("firmware")["ok"])
+        self.rom.read_mac.return_value = range(6)
+        old = self.flash[pair.CONFIG]
+        for index in (0, 105, 170, 235, 300):
+            changed = bytearray(old)
+            changed[index] ^= 1
+            if index < 300:  # wrong magic or keys, even with a valid CRC
+                struct.pack_into("<I", changed, 300, zlib.crc32(changed[:300]))
+            with self.subTest(index=index), patch.dict(self.flash, {pair.CONFIG: bytes(changed)}):
+                self.assertFalse(self.invoke("firmware")["ok"])
+        for field in (68, 72):  # application offset and length
+            bad = bytearray(self.flash[0x8000])
+            bad[field] ^= 1
+            with self.subTest(field=field), patch.dict(self.flash, {0x8000: bytes(bad)}):
+                self.assertFalse(self.invoke("firmware")["ok"])
+        self.tool.write_flash.assert_not_called()
+        self.assertEqual(self.saved.read_bytes(), self.before)
+
+    def test_invalid_firmware_and_interrupted_upgrade(self):
+        self.prepare_firmware()
+        image = self.folder / "firmware.bin"
+        image.write_bytes(self.app[:-1])
+        self.assertFalse(self.invoke("firmware")["ok"])
+        self.tool.write_flash.assert_not_called()
+        image.write_bytes(self.app)
+        self.tool.verify_flash.side_effect = RuntimeError("only-a-test")
+        self.assertFalse(self.invoke("firmware")["ok"])
+        self.assertEqual(self.writes, {0x10000: self.app})
+        self.assertEqual(self.saved.read_bytes(), self.before)
+        self.chip.watchdog_reset.assert_not_called()
+        self.tool.verify_flash.side_effect = None
+        self.assertTrue(self.invoke("firmware")["ok"])
 
     def test_wrong_target(self):
         self.chip.read_flash.return_value = b"reachy_sticks3\0"

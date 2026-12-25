@@ -22,6 +22,9 @@
   &nbsp; <a href="#meet-the-sticks3">Hardware</a> · <a href="#read-the-face">Expressions</a> · <a href="#first-run">Setup</a> · <a href="#build-on-windows-x64">Build</a> · <a href="#star-history">Star history</a>
 </p>
 
+> [!NOTE]
+> **New in the 0.9.37 source build** · [Live camera preview and smoother motor recovery](#whats-new-in-0937). The 0.9.36 download above is the earlier motion-only installer.
+
 > [!IMPORTANT]
 > **A powered USB dock is required.** Choose a dock with its own power input and a USB data port. A charge-only cable won’t carry motor commands.
 
@@ -81,17 +84,30 @@ The animated Stick above is a mockup. These are the actual 135 × 240 pixel layo
 | Red crosses | Check the last row for the fault and motor ID, when available. |
 
 
+## What's new in 0.9.37
+
+- **Live camera preview** opens in the desktop controls before or after you enable motors. The camera stays off until you select **Show camera**. **Live** appears once the first frame arrives. Select **Stop camera** to close the stream. The first preview may download a separate Python 3.13 runtime.
+- **Wake from rest** checks each neck joint against its current position and stored goal. You can enable, disable and enable again without reconnecting. An antenna near the encoder boundary may stay unpowered for that cycle. A single noisy reading at a neck limit pauses motion for a fresh sample.
+- **Update Stick firmware** upgrades an already paired standalone Stick without changing Wi-Fi or pairing keys. Updating the Windows app alone leaves the Stick firmware unchanged.
+
+### Upgrade a paired 0.9.36 Stick
+
+1. Install the [0.9.37 source build](#build-on-windows-x64) on the PC that holds the pairing. Existing 0.9.36 firmware still supports motion.
+2. Disable the motors and wait for **TORQUE OFF**. In **Stick settings**, choose **Stop Stick service**. Connect the paired Stick directly to the PC in USB download mode.
+3. Choose **Update Stick firmware**, then **Find StickS3**. Check the USB port, confirm the selected device and leave it connected until verification finishes. This writes only the application partition. The updater checks the device identity, saved keys and partition layout first.
+4. Move the Stick back to the powered dock and reconnect. Use **Show camera** in the desktop controls. If no camera appears, check the USB data cable and confirm that the firmware update finished.
+
 ## Daily use
 
 Power the dock and Reachy, then open **Sticky Reachy Standalone**. The app starts its own service, finds the paired Stick over Wi-Fi and opens the controls. No separate robot app, server or terminal is required.
 
-When Reachy has room to move, click **Enable motors** once. Choose **Expressions** to play a movement. Press **A** to stop. This app controls motion only.
+When Reachy has room to move, click **Enable motors** once. Choose **Expressions** to play a movement. Press **A** to stop the motors. The camera has its own stop button.
 
 If the dock is slow to appear, leave it plugged in while the app checks. Choose **Reconnect** if the connection fails. Use **Stick settings** for Wi-Fi changes and diagnostics. Use the gear menu for other connection modes.
 
 ## First run
 
-**Already using 0.9.35?** Keep your existing installation if your Stick runs STICKY-DXL/2. This preview requires STICKY-DXL/3. The Wi-Fi update only changes network settings. In-place firmware upgrades for previously paired Sticks are not supported.
+**Already using 0.9.35?** Keep your existing installation if your Stick runs STICKY-DXL/2. The current desktop requires the standalone STICKY-DXL/3 or newer paired protocol. The Wi-Fi update only changes network settings.
 
 1. Download the [Windows x64 installer](https://github.com/sandrokitchener/StickyReachy/releases/tag/v0.9.36) and install the MSI. Open **Sticky Reachy Standalone**. Allow internet access for the first download of USB tools, runtime dependencies and animations.
 2. Connect the StickS3 you want to provision directly to the PC with a USB data cable. Select **Find StickS3** and verify the selected device. Flashing replaces its firmware and settings. Use a dedicated StickS3 and leave any other Stick disconnected.
@@ -120,21 +136,19 @@ Use **Disable motors** when finished. **Press blue A to stop in an emergency.** 
 
 **Building from main** — The updated desktop controller and paired firmware work together. The Stick buffers motion and reads motor positions locally. If Wi-Fi drops during an active movement, the Stick discards queued targets and can keep the motors powered. The same controller can resume automatically from the measured pose when the connection returns. Press **A** before handling Reachy if you lose the connection. An antenna at the encoder boundary can stay unpowered while the other joints move.
 
-The 0.9.36 installer predates this change. With older firmware, a lost session still requires reconnecting and enabling again.
+The 0.9.36 installer predates this change. With older firmware, a lost session still requires reconnecting and enabling again. If the Stick confirms torque is off but cannot restore the motor settings, correct the fault and press **A** again to retry cleanup.
 
 The desktop player uses Pollen’s original recordings. When a sample exceeds calibrated travel, the player reduces the head pose toward neutral as a unit and limits antenna travel. The files and timing stay intact. The Stick still checks the targets independently.
 
 ## Desktop apps
 
-Browse the catalog and install trusted apps on the Windows PC. Apps use a separate Python environment and run with your Windows account’s permissions. Enable motors before starting a motion app. Stop the app before returning to manual control. This build supports the motion path. Wireless camera, microphone and speaker streaming are unavailable. Apps requiring those features or a hardcoded port may not work.
+Browse the catalog and install trusted apps on the Windows PC. Apps use a separate Python environment and run with your Windows account’s permissions. Enable motors before starting a motion app. Stop the app before returning to manual control. The preview closes when a robot app takes control. The desktop preview does not expose camera, microphone or speaker streams to third-party apps. Apps requiring those features or a hardcoded port may not work.
 
 ## Compatibility and privacy
 
-Use matching STICKY-DXL/3 firmware and controller builds. Other firmware may fail the handshake. The desktop gateway listens on 127.0.0.1 port 18001. No external robot service is required. The app keeps pairing data under `%LOCALAPPDATA%\Sticky Reachy Standalone`. Keep this folder and any device backups private. The Wi-Fi password is provisioned over USB and stored on the device. Treat physical access to its flash as access to the credentials.
+The desktop negotiates STICKY-DXL/4 with the updated paired firmware and keeps STICKY-DXL/3 support for the previous installer. Other firmware may fail the handshake. The desktop gateway listens on 127.0.0.1 port 18001. No external robot service is required. The app keeps pairing data under `%LOCALAPPDATA%\Sticky Reachy Standalone`. Keep this folder and any device backups private. The Wi-Fi password is provisioned over USB and stored on the device. Treat physical access to its flash as access to the credentials.
 
-## Roadmap
-
-- **Video streaming** — Explore a live preview from Reachy’s USB camera through the StickS3 to the desktop app over local Wi-Fi. Keep the camera off by default, show when streaming is active and provide a stop control. Test frame rate and latency during motion before enabling it in a release.
+The camera uses a separate encrypted connection on TCP port 8095. The desktop derives a camera key from the saved pairing. One local preview can run at a time. While the window decodes a frame, the gateway keeps only the newest pending frame. The Stick does not record video.
 
 ## Build on Windows x64
 
@@ -163,11 +177,14 @@ $env:Path = (& $python -c 'import sys; print(sys.base_prefix)') + ';' + $env:Pat
 rustup run stable cargo test --locked --manifest-path controller/Cargo.toml --lib
 & $python -B desktop/scripts/sticky/test_pair.py
 & $python -B runtime/test_desktop.py
+# After staging the runtime, with MinGW GCC on PATH
+gcc -std=c17 -O2 -shared -DSTICK_PAIRED=1 -DSTICK_LAN_MOTION=1 -DSTICK_LOCAL_LOOP=1 firmware/tests/motion_abi.c -o "$env:TEMP/sticky-sim.dll"
+& $python -B runtime/test_paired_loopback.py --engine-dll "$env:TEMP/sticky-sim.dll"
 # After downloading the animation libraries
 & $python -B runtime/test_recordings.py
 ```
 
-This preview has been tested with simulated motion. End-to-end flashing and physical motion with this standalone build still need validation. The preview installer is unsigned. Install updates manually.
+Offline checks cover camera negotiation and frame handling, a simulated firmware update and repeated enable cycles against a simulated motor bus. Physical flashing, live video during motion and operation on the dock still need validation for this standalone build. The preview installer is unsigned. Install updates manually.
 
 ## Star history
 

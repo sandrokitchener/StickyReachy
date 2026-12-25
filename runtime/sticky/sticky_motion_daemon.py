@@ -115,6 +115,8 @@ def read_endpoint(address, interface, token, path):
         body = response.read(16385)
         if response.status != 200 or len(body) > 16384:
             raise RuntimeError(f'Stick {path} unavailable')
+        if response.length:
+            raise http.client.IncompleteRead(body, response.length)
         data = json.loads(body)
         if not isinstance(data, dict):
             raise RuntimeError(f'Invalid Stick {path} response')
@@ -208,16 +210,21 @@ def require_healthy_faults(data):
 
 def configure_transport(status, controller):
     # A saved pairing may still be running the original /3 firmware.
-    for key in ('STICKS3_LOCAL_LOOP', 'STICKS3_HOLD', 'STICKS3_ANTENNA_ISOLATION'):
+    for key in ('STICKS3_LOCAL_LOOP', 'STICKS3_HOLD', 'STICKS3_SLEEP_HOLD',
+                'STICKS3_ANTENNA_ISOLATION', 'STICKS3_ANTENNA_JITTER'):
         os.environ.pop(key, None)
     if (status.get('motion_protocol') != 3 or status.get('motion_hold') is not True
             or getattr(controller, 'MOTION_HOLD', None) != 1):
         return
     os.environ['STICKS3_LOCAL_LOOP'] = '3'
     os.environ['STICKS3_HOLD'] = '1'
+    if status.get('sleep_hold') == 1:
+        os.environ['STICKS3_SLEEP_HOLD'] = '1'
     if (status.get('antenna_isolation') == 1
             and getattr(controller, 'ANTENNA_ISOLATION', None) == 1):
         os.environ['STICKS3_ANTENNA_ISOLATION'] = '1'
+        if status.get('antenna_jitter') == 1:
+            os.environ['STICKS3_ANTENNA_JITTER'] = '1'
 
 
 def antenna_warning(positions, *, isolation=False):
@@ -361,6 +368,9 @@ def build_app(factory, args, address, mac, access, interface, *, reader=read_end
                 problem = 'Motor feedback unavailable. Wait for the Stick connection.'
         return {'armed': status.get('motion_armed') is True and not problem,
                 'motors_enabled': status.get('motion_active') is True and enabled,
+                'camera_state': status.get('camera_state'),
+                'motion_paused': status.get('motion_paused') is True,
+                'passive_antennas': status.get('passive_antennas', 0),
                 **({'transport_error': problem} if problem else {})}
 
     def move_running():
@@ -397,11 +407,18 @@ def build_app(factory, args, address, mac, access, interface, *, reader=read_end
             return False
         return not (status['motion_armed'] or status['motion_active'] or status.get('motion_arm_pending'))
 
+    async def camera(socket, revoked):
+        from .camera import preview
+        status = state['status'] or {}
+        if status.get('camera_state') not in ('ready', 'open_failed', 'start_failed', 'timeout'):
+            return await socket.close(code=1008)
+        await preview(socket, revoked, address, interface.ip, access.motion_token)
+
     gateway = StickyGateway(app, desktop_port, ready=ready,
                             moving=control_busy, confirm_idle=confirm_idle,
                             managed=lambda: daemon.robot_app_lock.status().state.value != 'free',
                             origin_regex=CORS_ORIGIN_REGEX, transport='sticks3',
-                            motion_state=motion_state, move_running=move_running)
+                            motion_state=motion_state, move_running=move_running, camera=camera)
 
     async def stop_daemon():
         nonlocal stop_task
@@ -430,8 +447,10 @@ def build_app(factory, args, address, mac, access, interface, *, reader=read_end
                 stage = 'Pollen readiness'
                 if not ready():
                     raise RuntimeError('Pollen backend unavailable')
+                if gateway.camera_revoked is not None and gateway.managed():
+                    gateway.stop_camera()
             except Exception as exc:
-                if (stage == 'status read' and isinstance(exc, OSError) and previous
+                if (stage == 'status read' and isinstance(exc, (OSError, http.client.IncompleteRead)) and previous
                         and previous.get('motion_active') is True and previous.get('hold_session') is True
                         and os.getenv('STICKS3_HOLD') == '1' and ready()):
                     # The authenticated native connection owns recovery.

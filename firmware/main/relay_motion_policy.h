@@ -30,7 +30,7 @@ static bool motion_in_range(unsigned index, int32_t ticks)
 // Pollen's Sync Write groups. The only single-ID goal group is body yaw.
 // None of the accepted parameter sequences can contain FF FF FD. Reject
 // stuffed, signed-negative and excess bytes rather than normalizing a goal.
-static motion_write_t motion_classify(const uint8_t *p, size_t n)
+static motion_write_t motion_parse_write(const uint8_t *p, size_t n, bool sleep_sample)
 {
     const motion_write_t invalid = {0};
     if (!p || n < 16 || n > MOTION_POSE_BYTES || p[7] != 0x83 || p[4] != 0xfe ||
@@ -43,7 +43,7 @@ static motion_write_t motion_classify(const uint8_t *p, size_t n)
     }
     if (p[8] != 116 || p[10] != 4) return invalid;
     motion_write_t w = {.kind = WRITE_GOAL};
-    if (n == 44) { w.group = 0; w.first = 1; w.count = 6; }       // 11Ã¢â‚¬â€œ16
+    if (n == 44) { w.group = 0; w.first = 1; w.count = 6; }       // 11-16
     else if (n == 19) { w.group = 1; w.first = 0; w.count = 1; }  // 10
     else if (n == 24) { w.group = 2; w.first = 7; w.count = 2; }  // 17, 18
 #if STICK_LAN_MOTION
@@ -54,9 +54,15 @@ static motion_write_t motion_classify(const uint8_t *p, size_t n)
         const uint8_t *v = p + 12 + 5*i;
         if (v[0] != 10 + w.first + i || v[3] || v[4]) return invalid;
         w.ticks[i] = v[1] | (v[2] << 8);
-        if (!motion_in_range(w.first + i, w.ticks[i])) return invalid;
+        if (!motion_in_range(w.first + i, w.ticks[i]) &&
+            !(sleep_sample && w.count==RELAY_IDS && i>=1 && i<=6)) return invalid;
     }
     return w;
+}
+
+static motion_write_t motion_classify(const uint8_t *p, size_t n)
+{
+    return motion_parse_write(p,n,false);
 }
 
 typedef enum {
@@ -83,7 +89,12 @@ typedef struct {
     uint32_t sequence, since, refreshed[MOTION_GROUPS];
     bool hold_on_gap; // Negotiated only for paired local sessions.
     uint8_t preloaded;
-    uint8_t passive; // bit 0 = ID 17, bit 1 = ID 18. Fixed until verified disable.
+    uint8_t passive; // bit 0 = ID 17, bit 1 = ID 18. Fixed for one enable cycle.
+#if STICK_LOCAL_LOOP
+    bool allow_sleep_sample;
+    uint8_t tucked; // neck axes holding a matching, already stored servo goal
+    uint8_t at_edge; // reached the limit, allow only one tick of encoder jitter
+#endif
     int32_t initial[RELAY_IDS];
 } motion_policy_t;
 
@@ -149,6 +160,9 @@ static motion_decision_t motion_poll(motion_policy_t *s, uint32_t now, bool heal
         // Keep read access and require release followed by a fresh press.
         s->phase = MOTION_WAIT_RELEASE;
         s->since = now;
+#if STICK_LOCAL_LOOP
+        s->allow_sleep_sample=false;
+#endif
     }
     return MOTION_BLOCK;
 }
@@ -185,7 +199,7 @@ static motion_decision_t motion_key(motion_policy_t *s, uint32_t now, bool down)
     return MOTION_BLOCK;
 }
 
-// Each position must be inside the calibrated limits.
+// Passive slots are antenna-only.
 static bool motion_passive(const motion_policy_t *s, unsigned i)
 {
     return i >= 7 && i < 9 && (s->passive & (1u << (i-7)));
@@ -196,8 +210,52 @@ static bool motion_boundary(int32_t pos)
     return pos == -1 || pos == 0 || pos == 4095 || pos == 4096;
 }
 
+#if STICK_LOCAL_LOOP
+// Only an axis outside its command limits needs a resting-position check.
+// These match the host's sleep_sample bounds and never authorize writes.
+static bool motion_rest_reading(unsigned i, int32_t tick)
+{
+    if (motion_in_range(i,tick)) return true;
+    switch (i) {
+    case 1: return tick>=1405 && tick<1502;
+    case 2: return tick>2844 && tick<=2872;
+    case 5: return tick>=1241 && tick<1252;
+    case 6: return tick>2594 && tick<=2703;
+    default: return false;
+    }
+}
+
+static bool motion_tucked(const motion_policy_t *s, unsigned i)
+{
+    return i>=1 && i<=6 && (s->tucked & (1u<<i));
+}
+
+static uint16_t motion_sleep_edge(const motion_policy_t *s, unsigned i)
+{
+    return motion_limits[i][s->initial[i]>=motion_limits[i][1]];
+}
+#endif
+
+static motion_write_t motion_request(const motion_policy_t *s, const uint8_t *p, size_t n)
+{
+#if STICK_LOCAL_LOOP
+    if (s->phase==MOTION_ARMED && s->hold_on_gap && s->allow_sleep_sample)
+        return motion_parse_write(p,n,true);
+#else
+    (void)s;
+#endif
+    return motion_classify(p,n);
+}
+
 static bool motion_observed(const motion_policy_t *s, unsigned i, int32_t pos)
 {
+#if STICK_LOCAL_LOOP
+    if (motion_tucked(s,i) && !motion_in_range(i,pos)) {
+        int32_t anchor=(s->at_edge & (1u<<i)) ? motion_sleep_edge(s,i) : s->initial[i];
+        return anchor <= motion_limits[i][0] ? pos>=anchor-1 && pos<motion_limits[i][0] :
+                                               pos<=anchor+1 && pos>motion_limits[i][1];
+    }
+#endif
     if (!motion_passive(s,i)) return motion_in_range(i,pos);
     // An unpowered antenna may settle inward. Never authorize another turn.
     return pos >= -1 && pos <= 4096;
@@ -230,6 +288,12 @@ static motion_pose_check_t motion_check_pose(const motion_policy_t *s, const mot
         }
         else if (f->torque[i] != enabled) mismatch = MOTION_POSE_TORQUE;
 #if STICK_LOCAL_LOOP
+        else if (motion_tucked(s,i)) {
+            if (present<initial-1 || present>initial+1) mismatch = MOTION_POSE_PRESENT;
+            else if (goal<initial-1 || goal>initial+1 || goal<present-1 || goal>present+1)
+                mismatch = MOTION_POSE_GOAL;
+            else continue;
+        }
         else if (i>=7 && (motion_boundary(present) || motion_boundary(goal))) mismatch = MOTION_POSE_PRESENT;
 #endif
         else if (!motion_at_goal(i, present, initial)) mismatch = MOTION_POSE_PRESENT;
@@ -285,7 +349,7 @@ static motion_decision_t motion_decide_checked(motion_policy_t *s, uint32_t now,
         stamp.session != s->session || !stamp.sequence || stamp.sequence != s->sequence + 1 ||
         !p) return motion_stop(s);
     uint32_t age = now - stamp.issued_ms;
-    motion_write_t w = motion_classify(p, n);
+    motion_write_t w = motion_request(s, p, n);
     if (age >= MOTION_FRAME_MS) {
 #if STICK_LAN_MOTION
         if (motion_skippable(p, n, age, motion_read_retry_limit(s->phase))) {
@@ -324,10 +388,42 @@ static motion_decision_t motion_decide_checked(motion_policy_t *s, uint32_t now,
     if (s->phase == MOTION_ARMED) {
         if (!f || !f->verified) return motion_stop(s);
 #if STICK_LOCAL_LOOP
-        // Decide exclusively from the local, torque-off sample. The host's
-        // neutral slot is a consistency check and is never sent to this ID.
-        for (unsigned i=7; i<9; ++i)
-            if (motion_boundary(f->present[i])) s->passive |= 1u << (i-7);
+        // Match a neutral host slot to local feedback at the seam, including
+        // one tick of drift since the host sampled the adjoining position.
+        for (unsigned i=7; i<9; ++i) {
+            int32_t pos=f->present[i];
+            bool neutral=w.count==RELAY_IDS && w.ticks[i]==2048;
+            if (motion_boundary(pos) || (neutral && (pos==1 || pos==2 || pos==4093 || pos==4094)))
+                s->passive |= 1u << (i-7);
+        }
+        if (s->allow_sleep_sample && s->hold_on_gap && w.count==RELAY_IDS) {
+            for (unsigned i=1;i<=6;++i) {
+                // The joint already holds this goal in RAM. Do not overwrite
+                // it, rebase it, or use an in-range substitute to enable.
+                int32_t raw=f->present[i], goal=f->goal[i], sample=w.ticks[i];
+                // The two observations can straddle the limit by one tick.
+                // In that case omit the preload in either direction.
+                if (motion_in_range(i,raw) && motion_in_range(i,sample)) continue;
+                if (!motion_rest_reading(i,raw) || !motion_rest_reading(i,sample)) {
+                    if (detail) {
+                        detail->check="initial_range";
+                        detail->mismatch_id=10+i;
+                    }
+                    return motion_stop(s);
+                }
+                if (sample<raw-1 || sample>raw+1) {
+                    motion_mismatch(detail,"preload_request",i,raw,sample);
+                    return motion_stop(s);
+                }
+                if (goal<raw-1 || goal>raw+1 || goal<sample-1 || goal>sample+1) {
+                    int32_t expected=(goal<raw-1 || goal>raw+1) ? raw : sample;
+                    motion_mismatch(detail,"preload_goal",i,goal,expected);
+                    return motion_stop(s);
+                }
+                s->initial[i]=sample;
+                s->tucked |= 1u<<i;
+            }
+        }
 #endif
         for (unsigned i = 0; i < RELAY_IDS; ++i)
             if (f->torque[i] || !motion_observed(s,i,f->present[i])) {
@@ -343,12 +439,21 @@ static motion_decision_t motion_decide_checked(motion_policy_t *s, uint32_t now,
     }
     if (s->phase != MOTION_PRELOADING || (s->preloaded & groups))
         return motion_stop(s);
-    for (unsigned i = 0; i < w.count; ++i)
+    for (unsigned i = 0; i < w.count; ++i) {
+#if STICK_LOCAL_LOOP
+        if (motion_tucked(s,w.first+i)) continue; // already matched all three readings
+        // Older hosts send the adjacent tick if the encoder reached the
+        // seam between samples. This ID stays unpowered and receives no goal.
+        if (motion_passive(s,w.first+i) &&
+            ((s->initial[w.first+i]==0 && w.ticks[i]==1) ||
+             (s->initial[w.first+i]==4095 && w.ticks[i]==4094))) continue;
+#endif
         if (motion_passive(s,w.first+i) ? w.ticks[i] != 2048 :
             !motion_at_goal(w.first+i, s->initial[w.first+i], w.ticks[i])) {
             motion_mismatch(detail, "preload_request", w.first+i, s->initial[w.first+i], w.ticks[i]);
             return motion_stop(s);
         }
+    }
     // Each motor is accepted once, together or in groups. Until a group is
     // accepted, its slots hold the original local sample. Freeze the raw
     // requests after validating the entire group. Never rebase on feedback.

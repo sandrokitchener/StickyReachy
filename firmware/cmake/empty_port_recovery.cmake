@@ -1,7 +1,10 @@
+# ESP32-S3: 2 hub interrupt pipes + 3 CDC pipes + 1 UVC stream.
+# Reserve channels for data streams. Control transfers only need a channel
+# from the first enqueue through the final dequeue, not while EP0 is idle.
 set(hcd "${usb_dir}/hcd_dwc.c")
 file(SHA256 "${hcd}" digest)
 if(NOT digest STREQUAL "5f8700d6e1cfcc50d5b3d12dc65b9f59d5469ab11778096425f51d5dd1c29a3d")
-    message(FATAL_ERROR "Review ESP-IDF DWC pipe lifecycle before enabling empty-port recovery")
+    message(FATAL_ERROR "Review ESP-IDF DWC pipe lifecycle before enabling paired USB")
 endif()
 file(READ "${hcd}" source)
 function(hcd_edit before after)
@@ -11,6 +14,35 @@ function(hcd_edit before after)
     endif()
     set(source "${patched}" PARENT_SCOPE)
 endfunction()
+hcd_edit("    usb_dwc_hal_chan_t *chan_obj;" "    usb_dwc_hal_chan_t *chan_obj;\n    bool channel_bound;")
+# Port reset, address and MPS updates keep the software characteristics current.
+hcd_edit("usb_dwc_hal_chan_set_ep_char(port->hal, pipe->chan_obj, &pipe->ep_char);"
+         "if (pipe->channel_bound) usb_dwc_hal_chan_set_ep_char(port->hal, pipe->chan_obj, &pipe->ep_char);")
+hcd_edit("usb_dwc_hal_chan_set_ep_char(pipe->port->hal, pipe->chan_obj, &pipe->ep_char);"
+         "if (pipe->channel_bound) usb_dwc_hal_chan_set_ep_char(pipe->port->hal, pipe->chan_obj, &pipe->ep_char);")
+hcd_edit("bool chan_allocated = usb_dwc_hal_chan_alloc(port->hal, pipe->chan_obj, (void *) pipe);"
+         "pipe->channel_bound = !is_default && usb_dwc_hal_chan_alloc(port->hal, pipe->chan_obj, (void *) pipe);\n    bool chan_allocated = is_default || pipe->channel_bound;")
+hcd_edit("    usb_dwc_hal_chan_free(pipe->port->hal, pipe->chan_obj);"
+         "    if (pipe->channel_bound) usb_dwc_hal_chan_free(pipe->port->hal, pipe->chan_obj);")
+hcd_edit("    if (pipe->port->flags.conn_dev_ena // Skip halting"
+         "    if (!pipe->channel_bound) { pipe->state = HCD_PIPE_STATE_HALTED; return ESP_OK; }\n    if (pipe->port->flags.conn_dev_ena // Skip halting")
+# Both changes run under HCD_ENTER_CRITICAL. Fail before touching the URB
+# when the two remaining channels are already handling control transfers.
+hcd_edit("    urb->hcd_ptr = (void *)pipe;" [=[
+    if (!pipe->channel_bound) {
+        HCD_CHECK_FROM_CRIT(usb_dwc_hal_chan_alloc(pipe->port->hal, pipe->chan_obj, pipe),
+                            ESP_ERR_NOT_SUPPORTED);
+        pipe->channel_bound = true;
+        usb_dwc_hal_chan_set_ep_char(pipe->port->hal, pipe->chan_obj, &pipe->ep_char);
+    }
+    urb->hcd_ptr = (void *)pipe;]=])
+hcd_edit("            pipe->cs_flags.has_urb = 0;" [=[
+            pipe->cs_flags.has_urb = 0;
+            if (pipe->ep_char.type == USB_DWC_XFER_TYPE_CTRL && pipe->channel_bound) {
+                assert(!pipe->multi_buffer_control.buffer_is_executing);
+                usb_dwc_hal_chan_free(pipe->port->hal, pipe->chan_obj);
+                pipe->channel_bound = false;
+            }]=])
 # A missed attach or failed initial reset can leave an empty port with no
 # pending events. Reuse the IDF recovery sequence, with stronger preconditions
 # for a retry. The check and the reset must share the driver's critical section.

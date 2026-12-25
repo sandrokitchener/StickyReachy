@@ -6,7 +6,7 @@ use std::{
     collections::{HashMap, VecDeque},
     fmt::Debug,
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     sync::mpsc::{self, Sender},
@@ -105,7 +105,8 @@ impl FullBodyPosition {
 pub struct ReachyMiniControlLoop {
     loop_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
     stop_signal: Arc<Mutex<bool>>,
-    tx: Sender<MotorCommand>,
+    tx: Sender<Queued>,
+    hold_on_gap: bool,
     motion_relay: bool,
     last_position: Arc<Mutex<Result<FullBodyPosition, MotorError>>>,
     last_torque: Arc<Mutex<Result<bool, MotorError>>>,
@@ -299,7 +300,7 @@ impl ReachyMiniControlLoop {
             return Err(MotorError::PortNotFound(serialport));
         }
 
-        let mut c = ReachyMiniMotorController::new(serialport.as_str())
+        let mut c = ReachyMiniMotorController::with_stop(serialport.as_str(), Some(stop_signal.clone()))
             .map_err(|e| {
                 log::warn!("Motor transport could not open: {e}");
                 MotorError::CouldNotOpenPort(serialport.clone())
@@ -387,6 +388,7 @@ impl ReachyMiniControlLoop {
         let last_control_mode = Arc::new(Mutex::new(Ok(last_control_mode)));
         let last_control_mode_clone = last_control_mode.clone();
 
+        let hold_on_gap = c.hold_on_gap;
         let loop_handle = std::thread::spawn(move || {
             run(
                 c,
@@ -405,6 +407,7 @@ impl ReachyMiniControlLoop {
             loop_handle: Arc::new(Mutex::new(Some(loop_handle))),
             stop_signal,
             motion_relay,
+            hold_on_gap,
             tx,
             last_position,
             last_torque,
@@ -447,13 +450,16 @@ impl ReachyMiniControlLoop {
         command: MotorCommand,
     ) -> Result<(), mpsc::error::SendError<MotorCommand>> {
         if self.motion_relay {
-            return self.tx.try_send(command).map_err(|e| {
-                // On overload stop dispatching immediately. Do not drain old poses.
+            let active_hold = self.hold_on_gap && relay_goal(&command)
+                && matches!(*self.last_torque.lock().unwrap(), Ok(true));
+            return enqueue_relay(&self.tx, command, active_hold).map_err(|e| {
+                // A closed receiver or lost control command is still fatal.
                 *self.stop_signal.lock().unwrap() = true;
-                mpsc::error::SendError(e.into_inner())
+                e
             });
         }
-        self.tx.blocking_send(command)
+        self.tx.blocking_send(Queued(command, None))
+            .map_err(|mpsc::error::SendError(Queued(cmd, _))| mpsc::error::SendError(cmd))
     }
 
     pub fn get_last_position(&self) -> Result<FullBodyPosition, MotorError> {
@@ -594,12 +600,43 @@ fn relay_goal(cmd: &MotorCommand) -> bool {
         | SetBodyRotation { .. } | SetAntennasPositions { .. })
 }
 
-fn append_relay(pending: &mut VecDeque<MotorCommand>, mut cmd: MotorCommand) {
+// Only confirmed active DXL/4 targets may expire here. Never give a pose
+// that waited out a network stall a new timestamp at the TCP boundary.
+#[derive(Debug)]
+struct Queued(MotorCommand, Option<Instant>);
+
+impl Queued {
+    fn expired(&self) -> bool {
+        self.1.is_some_and(|start| start.elapsed() >= Duration::from_millis(50))
+    }
+}
+
+fn enqueue_relay(tx: &Sender<Queued>, cmd: MotorCommand, active_hold: bool)
+    -> Result<(), mpsc::error::SendError<MotorCommand>>
+{
+    let disposable = active_hold && relay_goal(&cmd);
+    // Leave room for control traffic even when a snapshot or resume blocks.
+    // Do not wait on Python's publishing thread or replay the backlog.
+    match tx.try_reserve() {
+        Ok(_) if disposable && tx.capacity() < 3 => Ok(()),
+        Ok(slot) => {
+            slot.send(Queued(cmd, disposable.then(Instant::now)));
+            Ok(())
+        }
+        Err(mpsc::error::TrySendError::Full(_)) if disposable => Ok(()),
+        Err(_) => Err(mpsc::error::SendError(cmd)),
+    }
+}
+
+fn append_relay(pending: &mut VecDeque<Queued>, item: Queued) {
     use MotorCommand::*;
+    if item.expired() { return; }
+    let Queued(mut cmd, mut since) = item;
     if let SetAntennasPositions { positions: antennas } = cmd
-        && let [.., SetStewartPlatformPosition { position: stewart }, SetBodyRotation { position: body_yaw }]
-            = pending.make_contiguous()
+        && let [.., Queued(SetStewartPlatformPosition { position: stewart }, head),
+                    Queued(SetBodyRotation { position: body_yaw }, body)] = pending.make_contiguous()
     {
+        since = (*head).or(*body).or(since);
         cmd = SetAllGoalPositions { positions: FullBodyPosition {
             stewart: *stewart, body_yaw: *body_yaw, antennas,
             timestamp: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs_f64(),
@@ -610,32 +647,33 @@ fn append_relay(pending: &mut VecDeque<MotorCommand>, mut cmd: MotorCommand) {
         pending.clear();
     } else if relay_goal(&cmd) {
         // Keep standalone groups in their latest arrival order.
-        pending.retain(|old| std::mem::discriminant(old) != std::mem::discriminant(&cmd));
+        pending.retain(|old| std::mem::discriminant(&old.0) != std::mem::discriminant(&cmd));
     }
-    pending.push_back(cmd);
+    pending.push_back(Queued(cmd, since));
 }
 
-fn relay_batch(rx: &mut mpsc::Receiver<MotorCommand>, pending: &mut VecDeque<MotorCommand>) {
-    if pending.back().is_some_and(|cmd| !relay_goal(cmd)) {
+fn relay_batch(rx: &mut mpsc::Receiver<Queued>, pending: &mut VecDeque<Queued>) {
+    pending.retain(|item| !item.expired());
+    if pending.back().is_some_and(|item| !relay_goal(&item.0)) {
         return;
     }
     for _ in 0..rx.len() {
-        let Ok(cmd) = rx.try_recv() else { break };
-        let barrier = !relay_goal(&cmd);
-        append_relay(pending, cmd);
+        let Ok(item) = rx.try_recv() else { break };
+        let barrier = !relay_goal(&item.0);
+        append_relay(pending, item);
         if barrier { break; }
     }
 }
 
 // One shared window for the two remaining parts. Repeated head updates
 // cannot extend the wait or cause us to read through a control command.
-async fn next_relay_pose(rx: &mut mpsc::Receiver<MotorCommand>, pending: &mut VecDeque<MotorCommand>) {
+async fn next_relay_pose(rx: &mut mpsc::Receiver<Queued>, pending: &mut VecDeque<Queued>) {
     use MotorCommand::*;
     let deadline = time::Instant::now() + Duration::from_millis(1);
     for _ in 0..2 {
         if !matches!(pending.make_contiguous(),
-            [SetStewartPlatformPosition { .. }] |
-            [SetStewartPlatformPosition { .. }, SetBodyRotation { .. }]) {
+            [Queued(SetStewartPlatformPosition { .. }, _)] |
+            [Queued(SetStewartPlatformPosition { .. }, _), Queued(SetBodyRotation { .. }, _)]) {
             break;
         }
         let Ok(Some(cmd)) = time::timeout_at(deadline, rx.recv()).await else { break };
@@ -646,7 +684,7 @@ async fn next_relay_pose(rx: &mut mpsc::Receiver<MotorCommand>, pending: &mut Ve
 fn run(
     mut c: ReachyMiniMotorController,
     stop_signal: Arc<Mutex<bool>>,
-    mut rx: mpsc::Receiver<MotorCommand>,
+    mut rx: mpsc::Receiver<Queued>,
     last_position: Arc<Mutex<Result<FullBodyPosition, MotorError>>>,
     last_torque: Arc<Mutex<Result<bool, MotorError>>>,
     last_control_mode: Arc<Mutex<Result<u8, MotorError>>>,
@@ -678,7 +716,7 @@ fn run(
             // Bound the converse as well: sample feedback after three writes.
             let next = if motion_relay {
                 relay_batch(&mut rx, &mut pending);
-                if writes >= 3 && !matches!(pending.front(), Some(MotorCommand::DisableTorque())) {
+                if writes >= 3 && !matches!(pending.front(), Some(Queued(MotorCommand::DisableTorque(), _))) {
                     interval.reset();
                     None
                 } else {
@@ -686,7 +724,7 @@ fn run(
                         tokio::select! {
                             biased;
                             Some(cmd) = rx.recv() => {
-                                pending.push_back(cmd);
+                                append_relay(&mut pending, cmd);
                                 relay_batch(&mut rx, &mut pending);
                             },
                             _ = interval.tick() => (),
@@ -705,7 +743,9 @@ fn run(
                 break;
             }
             match next {
-                Some(command) => {
+                Some(item) => {
+                    if item.expired() { continue; }
+                    let command = item.0;
                     if motion_relay { writes += 1; }
                     let write_tick = std::time::Instant::now();
                     let result = handle_commands(&mut c, last_torque.clone(), last_control_mode.clone(), command, read_allowed_retries, &stop_signal);
@@ -786,7 +826,7 @@ fn run(
                     if rx.is_empty() {
                         break;
                     }
-                    if let Some(command) = rx.recv().await {
+                    if let Some(Queued(command, _)) = rx.recv().await {
                         let _ = handle_commands(&mut c, last_torque.clone(), last_control_mode.clone(), command, read_allowed_retries, &stop_signal);
                     }
                 }
@@ -945,20 +985,65 @@ mod relay_batch_tests {
     use super::{MotorCommand::*, *};
 
     #[test]
+    fn active_hold_sheds_pose_backlog_but_keeps_disable() {
+        let (tx, mut rx) = mpsc::channel(24);
+        for i in 0..250 {
+            let p = i as f64;
+            enqueue_relay(&tx, SetStewartPlatformPosition { position: [p; 6] }, true).unwrap();
+            enqueue_relay(&tx, SetBodyRotation { position: p }, true).unwrap();
+            enqueue_relay(&tx, SetAntennasPositions { positions: [p; 2] }, true).unwrap();
+        }
+        assert_eq!(rx.len(), 21);
+        enqueue_relay(&tx, DisableTorque(), true).unwrap();
+        let mut batch = VecDeque::new();
+        relay_batch(&mut rx, &mut batch);
+        assert!(matches!(batch.pop_front(), Some(Queued(DisableTorque(), None))));
+        assert!(batch.is_empty() && rx.is_empty());
+        drop(rx);
+        assert!(enqueue_relay(&tx, SetBodyRotation { position: 1. }, true).is_err());
+    }
+
+    #[test]
+    fn resume_discards_old_local_targets_and_accepts_a_fresh_pose() {
+        let (tx, mut rx) = mpsc::channel(24);
+        let old = Some(Instant::now() - Duration::from_secs(5));
+        let mut batch = VecDeque::from([Queued(SetBodyRotation { position: 1. }, old)]);
+        tx.try_send(Queued(SetAntennasPositions { positions: [2.; 2] }, old)).unwrap();
+        relay_batch(&mut rx, &mut batch);
+        assert!(batch.is_empty());
+        enqueue_relay(&tx, SetStewartPlatformPosition { position: [3.; 6] }, true).unwrap();
+        enqueue_relay(&tx, SetBodyRotation { position: 3. }, true).unwrap();
+        enqueue_relay(&tx, SetAntennasPositions { positions: [3.; 2] }, true).unwrap();
+        relay_batch(&mut rx, &mut batch);
+        assert!(matches!(batch.pop_front(), Some(Queued(SetAllGoalPositions { positions }, Some(_)))
+            if positions.body_yaw == 3. && positions.stewart == [3.; 6] && positions.antennas == [3.; 2]));
+        assert!(batch.is_empty());
+    }
+
+    #[test]
+    fn legacy_preload_and_control_overload_still_fail() {
+        let (tx, mut rx) = mpsc::channel(1);
+        enqueue_relay(&tx, SetBodyRotation { position: 0. }, false).unwrap();
+        assert!(enqueue_relay(&tx, SetBodyRotation { position: 2. }, false).is_err());
+        assert!(enqueue_relay(&tx, EnableTorque(), true).is_err());
+        assert!(matches!(rx.try_recv(), Ok(Queued(SetBodyRotation { position: 0. }, None))));
+    }
+
+    #[test]
     fn split_publication_does_not_mix_two_poses() {
         let (tx, mut rx) = mpsc::channel(24);
         let mut batch = VecDeque::new();
-        tx.try_send(SetStewartPlatformPosition { position: [1.; 6] }).unwrap();
-        tx.try_send(SetBodyRotation { position: 1. }).unwrap();
-        tx.try_send(SetAntennasPositions { positions: [1.; 2] }).unwrap();
-        tx.try_send(SetStewartPlatformPosition { position: [2.; 6] }).unwrap();
+        enqueue_relay(&tx, SetStewartPlatformPosition { position: [1.; 6] }, false).unwrap();
+        enqueue_relay(&tx, SetBodyRotation { position: 1. }, false).unwrap();
+        enqueue_relay(&tx, SetAntennasPositions { positions: [1.; 2] }, false).unwrap();
+        enqueue_relay(&tx, SetStewartPlatformPosition { position: [2.; 6] }, false).unwrap();
         relay_batch(&mut rx, &mut batch);
-        assert!(matches!(batch.pop_front(), Some(SetAllGoalPositions { positions })
+        assert!(matches!(batch.pop_front().map(|q| q.0), Some(SetAllGoalPositions { positions })
             if positions.stewart == [1.; 6] && positions.body_yaw == 1. && positions.antennas == [1.; 2]));
-        tx.try_send(SetBodyRotation { position: 2. }).unwrap();
-        tx.try_send(SetAntennasPositions { positions: [2.; 2] }).unwrap();
+        enqueue_relay(&tx, SetBodyRotation { position: 2. }, false).unwrap();
+        enqueue_relay(&tx, SetAntennasPositions { positions: [2.; 2] }, false).unwrap();
         relay_batch(&mut rx, &mut batch);
-        assert!(matches!(batch.pop_front(), Some(SetAllGoalPositions { positions })
+        assert!(matches!(batch.pop_front().map(|q| q.0), Some(SetAllGoalPositions { positions })
             if positions.stewart == [2.; 6] && positions.body_yaw == 2. && positions.antennas == [2.; 2]));
         assert!(batch.is_empty());
     }
@@ -968,21 +1053,21 @@ mod relay_batch_tests {
         let (tx, mut rx) = mpsc::channel(24);
         let mut batch = VecDeque::new();
         for p in [1., 2.] {
-            tx.try_send(SetAllGoalPositions { positions: FullBodyPosition {
+            enqueue_relay(&tx, SetAllGoalPositions { positions: FullBodyPosition {
                 body_yaw: p, stewart: [p; 6], antennas: [p; 2], timestamp: p,
-            }}).unwrap();
+            }}, false).unwrap();
         }
         relay_batch(&mut rx, &mut batch);
-        assert!(matches!(batch.front(), Some(SetAllGoalPositions { positions })
+        assert!(matches!(batch.front().map(|q| &q.0), Some(SetAllGoalPositions { positions })
             if positions.timestamp == 2.));
         assert_eq!(batch.len(), 1);
-        tx.try_send(SetBodyRotation { position: 3. }).unwrap();
-        tx.try_send(DisableTorque()).unwrap();
-        tx.try_send(SetBodyRotation { position: 4. }).unwrap();
+        enqueue_relay(&tx, SetBodyRotation { position: 3. }, false).unwrap();
+        enqueue_relay(&tx, DisableTorque(), false).unwrap();
+        enqueue_relay(&tx, SetBodyRotation { position: 4. }, false).unwrap();
         relay_batch(&mut rx, &mut batch);
-        assert!(matches!(batch.pop_front(), Some(DisableTorque())));
+        assert!(matches!(batch.pop_front().map(|q| q.0), Some(DisableTorque())));
         assert!(batch.is_empty());
-        assert!(matches!(rx.try_recv(), Ok(SetBodyRotation { position: 4. })));
+        assert!(matches!(rx.try_recv().map(|q| q.0), Ok(SetBodyRotation { position: 4. })));
     }
 
     #[test]
@@ -990,18 +1075,18 @@ mod relay_batch_tests {
         let (tx, mut rx) = mpsc::channel(24);
         let (reply, _recv) = std::sync::mpsc::channel();
         let mut batch = VecDeque::new();
-        tx.try_send(SetStewartPlatformPosition { position: [1.; 6] }).unwrap();
-        tx.try_send(SetBodyRotation { position: 1. }).unwrap();
-        tx.try_send(CheckRelayIdle { tx: reply }).unwrap();
-        tx.try_send(SetAntennasPositions { positions: [2.; 2] }).unwrap();
-        tx.try_send(DisableTorque()).unwrap();
+        enqueue_relay(&tx, SetStewartPlatformPosition { position: [1.; 6] }, false).unwrap();
+        enqueue_relay(&tx, SetBodyRotation { position: 1. }, false).unwrap();
+        enqueue_relay(&tx, CheckRelayIdle { tx: reply }, false).unwrap();
+        enqueue_relay(&tx, SetAntennasPositions { positions: [2.; 2] }, false).unwrap();
+        enqueue_relay(&tx, DisableTorque(), false).unwrap();
         relay_batch(&mut rx, &mut batch);
-        assert!(matches!(batch.pop_front(), Some(SetStewartPlatformPosition { .. })));
+        assert!(matches!(batch.pop_front().map(|q| q.0), Some(SetStewartPlatformPosition { .. })));
         relay_batch(&mut rx, &mut batch);
-        assert!(matches!(batch.pop_front(), Some(SetBodyRotation { position: 1. })));
-        assert!(matches!(batch.pop_front(), Some(CheckRelayIdle { .. })));
+        assert!(matches!(batch.pop_front().map(|q| q.0), Some(SetBodyRotation { position: 1. })));
+        assert!(matches!(batch.pop_front().map(|q| q.0), Some(CheckRelayIdle { .. })));
         relay_batch(&mut rx, &mut batch);
-        assert!(matches!(batch.pop_front(), Some(DisableTorque())));
+        assert!(matches!(batch.pop_front().map(|q| q.0), Some(DisableTorque())));
         assert!(batch.is_empty());
     }
 
@@ -1009,19 +1094,19 @@ mod relay_batch_tests {
     fn coalesce_pose_without_crossing_enable_barrier() {
         let (tx, mut rx) = mpsc::channel(24);
         for p in [1., 2.] {
-            tx.try_send(SetStewartPlatformPosition { position: [p; 6] }).unwrap();
-            tx.try_send(SetBodyRotation { position: p }).unwrap();
-            tx.try_send(SetAntennasPositions { positions: [p; 2] }).unwrap();
+            enqueue_relay(&tx, SetStewartPlatformPosition { position: [p; 6] }, false).unwrap();
+            enqueue_relay(&tx, SetBodyRotation { position: p }, false).unwrap();
+            enqueue_relay(&tx, SetAntennasPositions { positions: [p; 2] }, false).unwrap();
         }
-        tx.try_send(EnableTorque()).unwrap();
-        tx.try_send(SetBodyRotation { position: 3. }).unwrap();
+        enqueue_relay(&tx, EnableTorque(), false).unwrap();
+        enqueue_relay(&tx, SetBodyRotation { position: 3. }, false).unwrap();
         let mut batch = VecDeque::new();
         relay_batch(&mut rx, &mut batch);
-        assert!(matches!(batch.pop_front(), Some(SetAllGoalPositions { positions })
+        assert!(matches!(batch.pop_front().map(|q| q.0), Some(SetAllGoalPositions { positions })
             if positions.stewart == [2.; 6] && positions.body_yaw == 2. && positions.antennas == [2.; 2]));
-        assert!(matches!(batch.pop_front(), Some(EnableTorque())));
+        assert!(matches!(batch.pop_front().map(|q| q.0), Some(EnableTorque())));
         assert!(batch.is_empty());
-        assert!(matches!(rx.try_recv(), Ok(SetBodyRotation { position: 3. })));
+        assert!(matches!(rx.try_recv().map(|q| q.0), Ok(SetBodyRotation { position: 3. })));
     }
 
     #[test]
@@ -1029,19 +1114,19 @@ mod relay_batch_tests {
         tokio::runtime::Runtime::new().unwrap().block_on(async {
             let (tx, mut rx) = mpsc::channel(8);
             let head = SetStewartPlatformPosition { position: [1.; 6] };
-            let mut batch = VecDeque::from([head.clone()]);
-            tx.try_send(SetBodyRotation { position: 2. }).unwrap();
-            tx.try_send(SetAntennasPositions { positions: [3.; 2] }).unwrap();
+            let mut batch = VecDeque::from([Queued(head.clone(), None)]);
+            enqueue_relay(&tx, SetBodyRotation { position: 2. }, false).unwrap();
+            enqueue_relay(&tx, SetAntennasPositions { positions: [3.; 2] }, false).unwrap();
             next_relay_pose(&mut rx, &mut batch).await;
-            assert!(matches!(batch.pop_front(), Some(SetAllGoalPositions { positions })
+            assert!(matches!(batch.pop_front().map(|q| q.0), Some(SetAllGoalPositions { positions })
                 if positions.stewart == [1.; 6] && positions.body_yaw == 2. && positions.antennas == [3.; 2]));
-            batch.push_back(head);
-            tx.try_send(DisableTorque()).unwrap();
-            tx.try_send(SetBodyRotation { position: 4. }).unwrap();
+            batch.push_back(Queued(head, None));
+            enqueue_relay(&tx, DisableTorque(), false).unwrap();
+            enqueue_relay(&tx, SetBodyRotation { position: 4. }, false).unwrap();
             next_relay_pose(&mut rx, &mut batch).await;
-            assert!(matches!(batch.pop_front(), Some(DisableTorque())));
+            assert!(matches!(batch.pop_front().map(|q| q.0), Some(DisableTorque())));
             assert!(batch.is_empty());
-            assert!(matches!(rx.try_recv(), Ok(SetBodyRotation { position: 4. })));
+            assert!(matches!(rx.try_recv().map(|q| q.0), Ok(SetBodyRotation { position: 4. })));
         });
     }
 }

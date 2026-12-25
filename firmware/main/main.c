@@ -33,6 +33,9 @@
 #define STICK_TOKEN STICK_LAN_HTTP_TOKEN
 #define STICK_PASSWORD STICK_LAN_PASSWORD
 #include "lan_network.h"
+#if STICK_PAIRED
+#include "camera.h"
+#endif
 #else
 #include "credentials.h"
 #endif
@@ -114,6 +117,9 @@ static bool motor_filter(const usb_device_desc_t *desc, uint8_t *config)
     // This dock's 0608 is on a sibling port. Reachy is under 0610 -> 0101.
     const bool spare_hub = desc->idVendor == 0x05e3 && desc->idProduct == 0x0608;
     const bool allow = (desc->bDeviceClass == USB_CLASS_HUB && !spare_hub) ||
+#if STICK_PAIRED
+                       (camera_enabled && desc->idVendor == CAMERA_VID && desc->idProduct == CAMERA_PID) ||
+#endif
                        (desc->idVendor == MOTOR_VID && desc->idProduct == MOTOR_PID);
     *config = 1;
     record_usb(allow ? "allow" : "skip", 0, desc);
@@ -740,7 +746,7 @@ static esp_err_t handle(httpd_req_t *req)
     else if (!strncmp(req->uri, "/antenna?", 9))
         return reject(req, "400 Bad Request", "Expected id=17 or id=18");
 
-    char reply[3328];
+    char reply[4096];
     xSemaphoreTake(bus, portMAX_DELAY);
     bool ready = serial && !disconnected;
 #if STICK_DXL_MOTION_RELAY
@@ -766,6 +772,8 @@ static esp_err_t handle(httpd_req_t *req)
         const bool holding=hold_session && engine.policy.phase==MOTION_ACTIVE && playout.paused;
         const unsigned pauses=playout.pauses;
         const bool latched=engine.fault_latched;
+        const bool cleanup=engine.cleanup_pending && engine.off_verified && ready &&
+                           bound_link.usb==serial_epoch;
         const unsigned fault_register=latched ? engine.monitor_address : 0;
         const unsigned fault_id=latched ? engine.monitor_id : 0;
         const int fault_value=latched ? engine.monitor_value : 0;
@@ -806,6 +814,7 @@ static esp_err_t handle(httpd_req_t *req)
                  "\"last_register\":%u,\"fault_motor\":%u,\"fault_value\":%d,"
                  "\"motion_hold\":true,\"hold_session\":%s,\"motion_paused\":%s,\"motion_pauses\":%u,"
                  "\"antenna_isolation\":1,\"passive_antennas\":%u,"
+                 "\"sleep_hold\":1,\"antenna_jitter\":1,\"cleanup_pending\":%s,"
 #endif
                  "\"motion_late_reads\":%u,\"motion_late_goals\":%u,\"motion_arm_pending\":%s,"
 #endif
@@ -839,6 +848,7 @@ static esp_err_t handle(httpd_req_t *req)
                  "\"devices_seen\":%u,\"last_device\":\"%04x:%04x\","
                  "\"usb_error\":\"%s\",\"rx_bytes\":%u,\"failed_queries\":%u,\"lcd_status\":\"%s\","
 #if STICK_PAIRED
+                 "\"camera_state\":\"%s\",\"camera_width\":%u,\"camera_height\":%u,\"camera_error\":%d,"
                  "\"usb_retries\":%u,\"root_connected\":%s,"
 #endif
                  "\"usb_input_mv\":%s,\"configured_devices\":%s,\"motor_only\":true,"
@@ -848,7 +858,7 @@ static esp_err_t handle(httpd_req_t *req)
 #if STICK_LAN_MOTION
 #if STICK_LOCAL_LOOP
                  boolean(local_loop), samples, steps, queued, delivered, skipped, boolean(latched),
-                 fault_register, fault_id, fault_value, boolean(hold_session), boolean(holding), pauses, passive,
+                 fault_register, fault_id, fault_value, boolean(hold_session), boolean(holding), pauses, passive, boolean(cleanup),
 #endif
                  atomic_load(&motion_late_reads), atomic_load(&motion_late_goals),
                  boolean(phase == MOTION_PRESSING || phase == MOTION_PRELOADING || phase == MOTION_ENABLING),
@@ -869,6 +879,7 @@ static esp_err_t handle(httpd_req_t *req)
                  atomic_load(&seen), last >> 16, last & 65535,
                  esp_err_to_name(usb_error), atomic_load(&rx_bytes), atomic_load(&failures), display_status(),
 #if STICK_PAIRED
+                 atomic_load(&camera_state), (unsigned)camera_width, (unsigned)camera_height, (int)camera_error,
                  (unsigned)usb_retries, boolean(stick_root_connected()),
 #endif
                  voltage, configured, objects, (unsigned)SERIAL_SETTLE_MS,
@@ -994,6 +1005,9 @@ void app_main(void)
         .intr_flags = ESP_INTR_FLAG_LEVEL1, .enum_filter_cb = motor_filter,
     };
     ESP_ERROR_CHECK(usb_host_install(&usb));
+#if STICK_PAIRED
+    const bool camera_installed = install_camera();
+#endif
     if (!xTaskCreate(usb_events, "usb", 4096, NULL, 5, NULL)) abort();
     const cdc_acm_host_driver_config_t driver = {
         .driver_task_stack_size = 4096, .driver_task_priority = 6,
@@ -1004,10 +1018,10 @@ void app_main(void)
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = 8080;
-    config.stack_size = 10240;
+    config.stack_size = 11264;
     config.lru_purge_enable = true;
 #if STICK_LAN
-    config.max_open_sockets = 4; // Reserve UDP discovery, DXL listener and client sockets.
+    config.max_open_sockets = 4; // Paired config reserves a further two sockets for video.
 #endif
     const char *paths[] = {
         "/status", "/scan", "/read", "/faults", "/wiggle", "/antenna", "/power", "/joints",
@@ -1031,5 +1045,12 @@ void app_main(void)
 #elif STICK_DXL_MOTION_RELAY
     if (!xTaskCreate(motion_supervisor, "dxl-watch", 5120, NULL, 5, NULL)) abort();
     if (!xTaskCreate(relay_server, "dxl-motion", 7168, NULL, 4, NULL)) abort();
+#endif
+#if STICK_PAIRED
+    if (!camera_installed || !xTaskCreate(camera_listener, "camera-tls", 8192, NULL, 2, NULL)) {
+        camera_enabled = false;
+        camera_state = "unavailable";
+    }
+    while (camera_client) ESP_ERROR_CHECK(usb_host_client_handle_events(camera_client, portMAX_DELAY));
 #endif
 }

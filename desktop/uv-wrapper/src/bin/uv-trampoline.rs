@@ -663,6 +663,7 @@ fn run_sticky_motion(data_dir: &std::path::PathBuf, runtime: &std::path::Path) -
 
     println!("[Sticky] Checking the provisioned Stick and its motors.");
     let status = python_command(&python, runtime)
+        .env("STICKY_CAMERA_UV", uv_exe_path(data_dir))
         .args(["-m", "sticky.sticky_motion_daemon", "--profile"])
         .arg(profile)
         .arg("--extension-dir")
@@ -685,7 +686,7 @@ fn run_sticky_pair(
 ) -> Option<ExitCode> {
     use std::os::windows::fs::OpenOptionsExt;
 
-    if !matches!(action, "list" | "install" | "reconfigure")
+    if !matches!(action, "list" | "install" | "reconfigure" | "firmware")
         || !script.is_absolute()
         || script.file_name()? != "pair.py"
         || !script.is_file()
@@ -703,7 +704,7 @@ fn run_sticky_pair(
         .open(data_dir.join("pair.lock"))
         .ok()?;
     let configured = data_dir.join("lan-motion.json").try_exists().ok()?;
-    if (action == "install" && configured) || (action == "reconfigure" && !configured) {
+    if (action == "install" && configured) || (matches!(action, "reconfigure" | "firmware") && !configured) {
         return None;
     }
     uv_wrapper::download_uv(data_dir).ok()?;

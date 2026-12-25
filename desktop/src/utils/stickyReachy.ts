@@ -5,6 +5,9 @@ export type StickyStatus = {
   connected: boolean;
   simulated?: boolean;
   media?: boolean;
+  camera_state?: string | null;
+  motion_paused?: boolean;
+  passive_antennas?: number;
   armed?: boolean;
   motors_enabled?: boolean;
   transport_error?: string;
